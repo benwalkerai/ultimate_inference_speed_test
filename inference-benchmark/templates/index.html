@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Inference Benchmark Tool</title>
+
+    {{ url_for('static', filename='style.css') }}
+
+    <script defer
+            src="https://cdn.jsdelivr.net/npm/chart class="container">
+
+    <header>
+        <h1>Inference Benchmark Tool</h1>
+        <p>Compare LLM endpoints side-by-side</p>
+    </header>
+
+    <div class="card">
+
+        <h2>Benchmark Configuration</h2>
+
+        <div class="form-group">
+            <label>Prompt</label>
+
+            <textarea id="prompt"
+                      rows="6"
+                      placeholder="Enter benchmark prompt...">
+Explain quantum computing in simple terms.
+            </textarea>
+        </div>
+
+        <div class="row">
+
+            <div class="form-group">
+                <label>Requests</label>
+
+                <input
+                    type="number"
+                    id="requests"
+                    value="10"
+                    min="1">
+            </div>
+
+            <div class="form-group">
+                <label>Concurrency</label>
+
+                <input
+                    type="number"
+                    id="concurrency"
+                    value="2"
+                    min="1">
+            </div>
+
+        </div>
+
+    </div>
+
+    <div class="card">
+
+        <div class="section-header">
+            <h2>Endpoints</h2>
+
+            <button
+                class="btn-primary"
+                onclick="addEndpoint()">
+                Add Endpoint
+            </button>
+        </div>
+
+        <table>
+
+            <thead>
+            <tr>
+                <th>Name</th>
+                <th>URL</th>
+                <th>Model</th>
+                <th>Action</th>
+            </tr>
+            </thead>
+
+            <tbody id="endpointTable">
+            </tbody>
+
+        </table>
+
+    </div>
+
+    <div class="action-panel">
+
+        <button
+            id="runBtn"
+            class="btn-run"
+            onclick="runBenchmark()">
+
+            Run Benchmark
+
+        </button>
+
+    </div>
+
+    <div id="statusArea" class="hidden">
+        Running benchmark...
+    </div>
+
+    <div id="resultsContainer"></div>
+
+</div>
+
+<script>
+
+let endpointCounter = 0;
+
+function addEndpoint(
+    name="",
+    url="",
+    model=""
+) {
+
+    endpointCounter++;
+
+    const row = document.createElement("tr");
+
+    row.innerHTML = `
+        <td>
+            <input class="endpoint-name"
+                value="${name}">
+        </td>
+
+        <td>
+            <input class="endpoint-url"
+                value="${url}">
+        </td>
+
+        <td>
+            <input class="endpoint-model"
+                value="${model}">
+        </td>
+
+        <td>
+            <button
+                class="btn-delete"
+                onclick="removeRow(this)">
+                Remove
+            </button>
+        </td>
+    `;
+
+    document
+        .getElementById("endpointTable")
+        .appendChild(row);
+}
+
+function removeRow(button) {
+
+    button
+        .parentElement
+        .parentElement
+        .remove();
+}
+
+function collectEndpoints() {
+
+    const rows = document.querySelectorAll(
+        "#endpointTable tr"
+    );
+
+    const endpoints = [];
+
+    rows.forEach(row => {
+
+        endpoints.push({
+
+            name:
+                row.querySelector(
+                    ".endpoint-name"
+                ).value,
+
+            url:
+                row.querySelector(
+                    ".endpoint-url"
+                ).value,
+
+            model:
+                row.querySelector(
+                    ".endpoint-model"
+                ).value
+        });
+    });
+
+    return endpoints;
+}
+
+async function runBenchmark() {
+
+    const payload = {
+
+        prompt:
+            document.getElementById(
+                "prompt"
+            ).value,
+
+        requests:
+            document.getElementById(
+                "requests"
+            ).value,
+
+        concurrency:
+            document.getElementById(
+                "concurrency"
+            ).value,
+
+        endpoints:
+            collectEndpoints()
+    };
+
+    document
+        .getElementById("statusArea")
+        .classList
+        .remove("hidden");
+
+    document
+        .getElementById("statusArea")
+        .innerText =
+        "Running benchmark...";
+
+    document
+        .getElementById("runBtn")
+        .disabled = true;
+
+    try {
+
+        const response =
+            await fetch(
+                "/api/run-benchmark",
+                {
+                    method:"POST",
+                    headers:{
+                        "Content-Type":
+                        "application/json"
+                    },
+                    body:
+                        JSON.stringify(payload)
+                }
+            );
+
+        const data =
+            await response.json();
+
+        renderResults(
+            data.results
+        );
+
+        document
+            .getElementById("statusArea")
+            .innerText =
+            "Completed";
+
+    } catch(error) {
+
+        console.error(error);
+
+        document
+            .getElementById(
+                "statusArea"
+            )
+            .innerText =
+            "Benchmark failed";
+    }
+
+    document
+        .getElementById("runBtn")
+        .disabled = false;
+}
+
+function renderResults(results) {
+
+    const container =
+        document.getElementById(
+            "resultsContainer"
+        );
+
+    container.innerHTML = "";
+
+    let chartLabels = [];
+    let ttftData = [];
+    let latencyData = [];
+    let tpsData = [];
+
+    results.forEach(result => {
+
+        chartLabels.push(
+            result.endpoint
+        );
+
+        ttftData.push(
+            result.avg_ttft_ms
+        );
+
+        latencyData.push(
+            result.avg_latency_ms
+        );
+
+        tpsData.push(
+            result.avg_tps
+        );
+
+        container.innerHTML += `
+
+            <div class="card result-card">
+
+                <h3>${result.endpoint}</h3>
+
+                <div class="metric-grid">
+
+                    <div>
+                        <span>Avg TTFT</span>
+                        <h2>${result.avg_ttft_ms} ms</h2>
+                    </div>
+
+                    <div>
+                        <span>Latency</span>
+                        <h2>${result.avg_latency_ms} ms</h2>
+                    </div>
+
+                    <div>
+                        <span>TPS</span>
+                        <h2>${result.avg_tps}</h2>
+                    </div>
+
+                    <div>
+                        <span>Success</span>
+                        <h2>${result.success_rate}%</h2>
+                    </div>
+
+                    <div>
+                        <span>P95</span>
+                        <h2>${result.p95_latency}</h2>
+                    </div>
+
+                    <div>
+                        <span>Requests</span>
+                        <h2>${result.total_requests}</h2>
+                    </div>
+
+                </div>
+
+            </div>
+        `;
+    });
+
+    container.innerHTML += `
+        <div class="card">
+            <canvas id="resultsChart"></canvas>
+        </div>
+    `;
+
+    const ctx =
+        document
+            .getElementById(
+                "resultsChart"
+            );
+
+    new Chart(ctx, {
+
+        type: 'bar',
+
+        data: {
+
+            labels: chartLabels,
+
+            datasets: [
+            {
+                label: 'TTFT (ms)',
+                data: ttftData
+            },
+            {
+                label: 'Latency (ms)',
+                data: latencyData
+            },
+            {
+                label: 'TPS',
+                data: tpsData
+            }
+            ]
+        }
+    });
+}
+
+addEndpoint(
+    "Azure OpenAI",
+    "https://endpoint-url",
+    "gpt-4o"
+);
+
+</script>
+
+</body>
+</html>
