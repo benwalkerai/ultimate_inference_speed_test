@@ -1,7 +1,13 @@
 [project]
 name = "inference-benchmark"
 version = "0.1.0"
-description = "Add your description here"
+description = "Ultimate inference speed test tool for comparing LLM inference endpoints"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "flask>=3.0.0",
+    "flask-sqlalchemy>=3.1.1",
+    "aiohttp>=3.9.0",
+    "numpy>=1.26.0",
+    "gunicorn>=21.2.0",
+]
