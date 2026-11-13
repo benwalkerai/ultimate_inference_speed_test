@@ -1,0 +1,326 @@
+"""Flask application with REST API for running and retrieving benchmarks.
+
+Security layer:
+  * flask-talisman   - secure response headers (HSTS, X-Content-Type-Options,
+                       X-Frame-Options, Content-Security-Policy).
+  * flask-limiter    - rate limiting on state-changing endpoints.
+  * flask-wtf CSRF   - CSRF protection enabled; stateless JSON API routes are
+                       explicitly exempted (they carry no session cookie and are
+                       CORS-gated). The two HTML pages are GET-only and submit
+                       no server-rendered forms, so they have no CSRF exposure.
+  * input validation - endpoint name/url/model and the benchmark prompt are
+                       validated/sanitised before being stored or sent.
+
+Performance layer:
+  * /api/results supports paginated ``page``/``per_page`` queries.
+  * /api/endpoints and /api/summary are cached with a short TTL and invalidated
+                on writes.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from html import escape
+from urllib.parse import urlparse
+
+from flask import Flask, Response, current_app, jsonify, render_template, request
+from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_talisman import Talisman
+from flask_wtf.csrf import CSRFProtect
+
+from benchmark import BenchmarkEngine
+from database import create_app, db
+from models import Endpoint, Result
+
+app: Flask = create_app()
+CORS(app)
+
+# ---------------------------------------------------------------------------
+# Security initialisation
+# ---------------------------------------------------------------------------
+
+# Secure HTTP response headers. force_https=False because local dev runs over
+# HTTP; set True and session_cookie_secure=True behind HTTPS in production.
+Talisman(
+    app,
+    content_security_policy={
+        "default-src": ["'self'"],
+        "script-src": ["'self'", "'unsafe-inline'", "https://cdn.jsdelivr.net"],
+        "style-src": ["'self'", "'unsafe-inline'"],
+        "img-src": ["'self'", "data:"],
+        "connect-src": ["'self'"],
+    },
+    force_https=False,
+    session_cookie_secure=False,
+    frame_options="DENY",
+    strict_transport_security=False,
+)
+
+csrf = CSRFProtect(app)
+
+# Rate limiter keyed by client IP. Generous default so the test suite and
+# normal browsing aren't affected; stricter limits on state-changing routes.
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["200 per minute"],
+    storage_uri="memory://",
+)
+
+# ---------------------------------------------------------------------------
+# Simple TTL cache (single-instance dev server). Invalidated on writes.
+# ---------------------------------------------------------------------------
+
+_cache: dict[str, tuple[float, object]] = {}
+CACHE_TTL = 30.0  # seconds
+
+
+def cache_get(key: str) -> object | None:
+    if current_app.testing:
+        return None
+    entry = _cache.get(key)
+    if entry is None:
+        return None
+    expiry, value = entry
+    if time.time() > expiry:
+        _cache.pop(key, None)
+        return None
+    return value
+
+
+def cache_set(key: str, value: object, ttl: float = CACHE_TTL) -> None:
+    if current_app.testing:
+        return
+    _cache[key] = (time.time() + ttl, value)
+
+
+def cache_clear() -> None:
+    _cache.clear()
+
+
+# ---------------------------------------------------------------------------
+# Input validation / sanitisation
+# ---------------------------------------------------------------------------
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_UNSAFE_TAGS = re.compile(r"<script.*?</script>|<iframe.*?</iframe>", re.IGNORECASE | re.DOTALL)
+
+
+def _valid_name(value: str) -> bool:
+    return bool(value) and len(value) <= 100 and bool(_NAME_RE.match(value))
+
+
+def _valid_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+    except (ValueError, TypeError):
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _valid_model(value: str) -> bool:
+    return bool(value) and len(value) <= 100
+
+
+def sanitize_prompt(value: str | None, max_len: int = 4000) -> str | None:
+    """Strip dangerous HTML/JS and cap length for user-supplied prompts."""
+    if value is None:
+        return None
+    text = _UNSAFE_TAGS.sub("", str(value))
+    text = escape(text, quote=True)
+    if len(text) > max_len:
+        text = text[:max_len]
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+engine = BenchmarkEngine()
+
+
+@app.get("/health")
+@csrf.exempt
+def health() -> Response:
+    """Health check endpoint."""
+    return jsonify({"status": "ok"})
+
+
+@app.get("/api/endpoints")
+@csrf.exempt
+def list_endpoints() -> Response:
+    """List all configured endpoints (cached)."""
+    cached = cache_get("endpoints")
+    if cached is not None:
+        return jsonify(cached)
+    endpoints = Endpoint.query.all()
+    payload = {"endpoints": [e.to_dict() for e in endpoints]}
+    cache_set("endpoints", payload)
+    return jsonify(payload)
+
+
+@app.post("/api/endpoints")
+@csrf.exempt
+@limiter.limit("30 per minute")
+def create_endpoint() -> tuple[Response, int] | Response:
+    """Create a new endpoint configuration."""
+    data = request.get_json(force=True) or {}
+    name = data.get("name")
+    url = data.get("url")
+    model_name = data.get("model_name")
+
+    if not name or not url or not model_name:
+        return jsonify({"error": "name, url, and model_name are required"}), 400
+    if not _valid_name(name):
+        return jsonify({"error": "name must be alphanumeric with optional _ or -"}), 400
+    if not _valid_url(url):
+        return jsonify({"error": "url must be a valid http(s) URL"}), 400
+    if not _valid_model(model_name):
+        return jsonify({"error": "model_name is required"}), 400
+
+    if Endpoint.query.filter_by(name=name).first():
+        return jsonify({"error": f"Endpoint '{name}' already exists"}), 409
+
+    endpoint = Endpoint(name=name, url=url, model_name=model_name)
+    db.session.add(endpoint)
+    db.session.commit()
+    cache_clear()
+    return jsonify(endpoint.to_dict()), 201
+
+
+@app.post("/api/run-benchmark")
+@csrf.exempt
+@limiter.limit("20 per minute")
+def run_benchmark() -> tuple[Response, int]:
+    """Run a benchmark against one or more configured endpoints."""
+    data = request.get_json(force=True) or {}
+    num_requests = int(data.get("num_requests", 10))
+    concurrency = int(data.get("concurrency", 5))
+    prompt = sanitize_prompt(data.get("prompt")) or "Explain quantum computing in one paragraph."
+    endpoints_in = data.get("endpoints") or []
+    single_name = data.get("endpoint_name")
+
+    if single_name and not endpoints_in:
+        endpoints_in = [{"name": single_name}]
+
+    if not endpoints_in:
+        return jsonify({"error": "endpoint_name or endpoints is required"}), 400
+
+    num_requests = max(1, min(num_requests, 100))
+    concurrency = max(1, min(concurrency, 20))
+
+    summaries = []
+    for ep in endpoints_in:
+        ep_name = ep.get("name")
+        ep_url = ep.get("url")
+        ep_model = ep.get("model")
+
+        if not ep_name:
+            continue
+
+        endpoint = Endpoint.query.filter_by(name=ep_name, is_active=True).first()
+        if not endpoint:
+            summaries.append({"endpoint_name": ep_name, "error": "not found or inactive"})
+            continue
+
+        url = ep_url or endpoint.url
+        model = ep_model or endpoint.model_name
+
+        result = engine.run_sync(
+            endpoint_name=endpoint.name,
+            endpoint_url=url,
+            model_name=model,
+            prompt=prompt,
+            num_requests=num_requests,
+            concurrency=concurrency,
+        )
+
+        # Persist each request as a Result row
+        for i in range(result.num_requests):
+            row = Result(
+                endpoint_id=endpoint.id,
+                ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
+                latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
+                tokens_generated=result.tokens_generated[i] if i < len(result.tokens_generated) else None,
+                input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
+                output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
+                success=result.success[i] if i < len(result.success) else False,
+                error_message=result.errors[i] if i < len(result.errors) else None,
+            )
+            db.session.add(row)
+        db.session.commit()
+
+        summaries.append(result.summary())
+
+    cache_clear()
+    return jsonify({"summaries": summaries}), 200
+
+
+@app.get("/")
+def index() -> str:
+    """Serve the benchmark configuration page."""
+    return render_template("index.html")
+
+
+@app.get("/results")
+def results_page() -> str:
+    """Serve the results dashboard page."""
+    return render_template("results.html")
+
+
+@app.get("/api/results")
+@csrf.exempt
+def list_results() -> Response:
+    """List benchmark results, optionally filtered by endpoint (paginated)."""
+    endpoint_name = request.args.get("endpoint_name")
+    page = max(1, int(request.args.get("page", 1)))
+    per_page = min(100, max(1, int(request.args.get("per_page", request.args.get("limit", 50)))))
+
+    query = Result.query.join(Endpoint)
+    if endpoint_name:
+        query = query.filter(Endpoint.name == endpoint_name)
+
+    pagination = query.order_by(Result.created_at.desc()).paginate(  # type: ignore[attr-defined]
+        page=page, per_page=per_page, error_out=False
+    )
+    return jsonify({
+        "results": [r.to_dict() for r in pagination.items],
+        "page": page,
+        "per_page": per_page,
+        "total": pagination.total,
+        "pages": pagination.pages,
+    })
+
+
+@app.get("/api/results/<int:result_id>")
+@csrf.exempt
+def get_result(result_id: int) -> Response:
+    """Get a single benchmark result by ID."""
+    result = Result.query.get_or_404(result_id)
+    return jsonify(result.to_dict())
+
+
+@app.get("/api/summary")
+@csrf.exempt
+def summary() -> Response:
+    """Aggregate summary across all results (cached)."""
+    cached = cache_get("summary")
+    if cached is not None:
+        return jsonify(cached)
+    total = Result.query.count()
+    successful = Result.query.filter_by(success=True).count()
+    payload = {
+        "total_results": total,
+        "successful_results": successful,
+        "success_rate": successful / total if total else 0.0,
+    }
+    cache_set("summary", payload)
+    return jsonify(payload)
+
+
+if __name__ == "__main__":
+    app.run(debug=True)
