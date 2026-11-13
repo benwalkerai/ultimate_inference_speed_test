@@ -11,3 +11,20 @@ dependencies = [
     "numpy>=1.26.0",
     "gunicorn>=21.2.0",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+    "mypy>=1.11.0",
+    "flask-cors>=4.0.0",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+ignore_missing_imports = true

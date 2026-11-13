@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from database import db
 
@@ -12,19 +13,19 @@ class Endpoint(db.Model):
 
     __tablename__ = "endpoints"
 
-    id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(100), nullable=False, unique=True)
-    url = db.Column(db.String(500), nullable=False)
-    model_name = db.Column(db.String(100), nullable=False)
-    is_active = db.Column(db.Boolean, default=True, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = db.Column(
+    id: int = db.Column(db.Integer, primary_key=True)
+    name: str = db.Column(db.String(100), nullable=False, unique=True)
+    url: str = db.Column(db.String(500), nullable=False)
+    model_name: str = db.Column(db.String(100), nullable=False)
+    is_active: bool = db.Column(db.Boolean, default=True, nullable=False)
+    created_at: datetime = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: datetime = db.Column(
         db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
 
     results = db.relationship("Result", backref="endpoint", lazy="dynamic", cascade="all, delete-orphan")
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
@@ -41,19 +42,19 @@ class Result(db.Model):
 
     __tablename__ = "results"
 
-    id = db.Column(db.Integer, primary_key=True)
-    endpoint_id = db.Column(db.Integer, db.ForeignKey("endpoints.id"), nullable=False, index=True)
+    id: int = db.Column(db.Integer, primary_key=True)
+    endpoint_id: int = db.Column(db.Integer, db.ForeignKey("endpoints.id"), nullable=False, index=True)
 
-    ttft_ms = db.Column(db.Float, nullable=True)
-    latency_ms = db.Column(db.Float, nullable=True)
-    tokens_generated = db.Column(db.Integer, nullable=True)
-    input_tokens = db.Column(db.Integer, nullable=True)
-    output_tokens = db.Column(db.Integer, nullable=True)
-    success = db.Column(db.Boolean, default=False, nullable=False)
-    error_message = db.Column(db.Text, nullable=True)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    ttft_ms: float | None = db.Column(db.Float, nullable=True)
+    latency_ms: float | None = db.Column(db.Float, nullable=True)
+    tokens_generated: int | None = db.Column(db.Integer, nullable=True)
+    input_tokens: int | None = db.Column(db.Integer, nullable=True)
+    output_tokens: int | None = db.Column(db.Integer, nullable=True)
+    success: bool = db.Column(db.Boolean, default=False, nullable=False)
+    error_message: str | None = db.Column(db.Text, nullable=True)
+    created_at: datetime = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "endpoint_id": self.endpoint_id,

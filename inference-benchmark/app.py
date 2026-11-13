@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from flask import Flask, jsonify, request, render_template
+from flask import Flask, jsonify, request, render_template, Response
 from flask_cors import CORS
 
 from benchmark import BenchmarkEngine
@@ -16,20 +16,20 @@ engine = BenchmarkEngine()
 
 
 @app.get("/health")
-def health():
+def health() -> dict[str, str]:
     """Health check endpoint."""
     return jsonify({"status": "ok"})
 
 
 @app.get("/api/endpoints")
-def list_endpoints():
+def list_endpoints() -> Response:
     """List all configured endpoints."""
     endpoints = Endpoint.query.all()
     return jsonify({"endpoints": [e.to_dict() for e in endpoints]})
 
 
 @app.post("/api/endpoints")
-def create_endpoint():
+def create_endpoint() -> tuple[Response, int] | Response:
     """Create a new endpoint configuration."""
     data = request.get_json(force=True) or {}
     name = data.get("name")
@@ -49,7 +49,7 @@ def create_endpoint():
 
 
 @app.post("/api/run-benchmark")
-def run_benchmark():
+def run_benchmark() -> tuple[Response, int]:
     """Run a benchmark against one or more configured endpoints."""
     data = request.get_json(force=True) or {}
     num_requests = int(data.get("num_requests", 10))
@@ -111,19 +111,19 @@ def run_benchmark():
 
 
 @app.get("/")
-def index():
+def index() -> str:
     """Serve the benchmark configuration page."""
     return render_template("index.html")
 
 
 @app.get("/results")
-def results_page():
+def results_page() -> str:
     """Serve the results dashboard page."""
     return render_template("results.html")
 
 
 @app.get("/api/results")
-def list_results():
+def list_results() -> Response:
     """List benchmark results, optionally filtered by endpoint."""
     endpoint_name = request.args.get("endpoint_name")
     limit = int(request.args.get("limit", 50))
@@ -144,7 +144,7 @@ def get_result(result_id: int):
 
 
 @app.get("/api/summary")
-def summary():
+def summary() -> Response:
     """Aggregate summary across all results."""
     total = Result.query.count()
     successful = Result.query.filter_by(success=True).count()

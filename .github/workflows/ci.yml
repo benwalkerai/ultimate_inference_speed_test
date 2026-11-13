@@ -1,0 +1,76 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - develop
+      - feature/*
+  pull_request:
+    branches:
+      - main
+      - master
+      - develop
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/uv-install-action@v3
+
+      - name: Install dependencies
+        working-directory: inference-benchmark
+        run: |
+          uv sync --extra dev
+
+      - name: Run linter (ruff)
+        working-directory: inference-benchmark
+        run: |
+          uv run ruff check .
+
+      - name: Run type checker (mypy)
+        working-directory: inference-benchmark
+        run: |
+          uv run mypy .
+
+      - name: Run tests
+        working-directory: inference-benchmark
+        run: |
+          uv run pytest --cov=. --cov-report=xml --cov-report=term
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: inference-benchmark/coverage.xml
+          retention-days: 30
+
+  coverage:
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download coverage report
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-report
+          path: inference-benchmark
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          files: ./inference-benchmark/coverage.xml
+          flags: unittests
+          name: codecov-umbrella
+          fail_ci_if_error: false

@@ -37,7 +37,6 @@ class BenchmarkResult:
 
     def summary(self) -> dict[str, Any]:
         """Aggregate all measurements into summary statistics."""
-
         def pct(values: list[float], q: float) -> float | None:
             if not values:
                 return None
@@ -49,10 +48,19 @@ class BenchmarkResult:
         ttft = [t for t in self.ttft_ms if t is not None]
         latency = [l for l in self.latency_ms if l is not None]
         tps_values = [
-            (t / (l / 1000.0)) if (t and l) else None
+            (t / (l / 1000.0))
             for t, l in zip(self.tokens_generated, self.latency_ms)
-            if t is not None and l is not None
+            if t is not None and l is not None and t > 0 and l > 0
         ]
+
+        def stats(values: list[float]) -> dict[str, float | None]:
+            if not values:
+                return {"min": None, "max": None, "mean": None}
+            return {
+                "min": min(values),
+                "max": max(values),
+                "mean": float(np.mean(values)),
+            }
 
         return {
             "endpoint_name": self.endpoint_name,
@@ -63,27 +71,9 @@ class BenchmarkResult:
             "successful_requests": len(successes),
             "failed_requests": fail_count,
             "success_rate": len(successes) / self.num_requests if self.num_requests else 0.0,
-            "ttft_ms": {
-                "min": min(ttft) if ttft else None,
-                "max": max(ttft) if ttft else None,
-                "mean": float(np.mean(ttft)) if ttft else None,
-                "p50": pct(ttft, 50),
-                "p95": pct(ttft, 95),
-                "p99": pct(ttft, 99),
-            },
-            "latency_ms": {
-                "min": min(latency) if latency else None,
-                "max": max(latency) if latency else None,
-                "mean": float(np.mean(latency)) if latency else None,
-                "p50": pct(latency, 50),
-                "p95": pct(latency, 95),
-                "p99": pct(latency, 99),
-            },
-            "tokens_per_second": {
-                "min": min(tps_values) if tps_values else None,
-                "max": max(tps_values) if tps_values else None,
-                "mean": float(np.mean(tps_values)) if tps_values else None,
-            },
+            "ttft_ms": {**stats(ttft), "p50": pct(ttft, 50), "p95": pct(ttft, 95), "p99": pct(ttft, 99)},
+            "latency_ms": {**stats(latency), "p50": pct(latency, 50), "p95": pct(latency, 95), "p99": pct(latency, 99)},
+            "tokens_per_second": stats(tps_values),
             "total_tokens_generated": sum(t for t in self.tokens_generated if t),
             "total_input_tokens": sum(t for t in self.input_tokens if t),
             "total_output_tokens": sum(t for t in self.output_tokens if t),
@@ -94,7 +84,7 @@ class BenchmarkResult:
 class BenchmarkEngine:
     """Runs concurrent inference benchmarks against LLM endpoints."""
 
-    def __init__(self, timeout: float = 120.0, max_retries: int = 3):
+    def __init__(self, timeout: float = 120.0, max_retries: int = 3) -> None:
         self.timeout = timeout
         self.max_retries = max_retries
 
@@ -176,7 +166,19 @@ class BenchmarkEngine:
         num_requests: int = 10,
         concurrency: int = 5,
     ) -> BenchmarkResult:
-        """Run a benchmark with N concurrent requests against an endpoint."""
+        """Run a benchmark with N concurrent requests against an endpoint.
+
+        Args:
+            endpoint_name: Name of the endpoint being benchmarked.
+            endpoint_url: URL of the LLM endpoint.
+            model_name: Name of the model to use.
+            prompt: The prompt to send for inference.
+            num_requests: Number of requests to make.
+            concurrency: Maximum number of concurrent requests.
+
+        Returns:
+            BenchmarkResult containing all measurements.
+        """
         result = BenchmarkResult(
             endpoint_name=endpoint_name,
             endpoint_url=endpoint_url,
@@ -188,7 +190,7 @@ class BenchmarkEngine:
 
         semaphore = asyncio.Semaphore(concurrency)
 
-        async def bounded_request(session, idx):
+        async def bounded_request(session: aiohttp.ClientSession, idx: int) -> dict[str, Any]:
             async with semaphore:
                 for attempt in range(self.max_retries):
                     r = await self._single_request(session, endpoint_url, model_name, prompt, idx)
@@ -223,7 +225,19 @@ class BenchmarkEngine:
         num_requests: int = 10,
         concurrency: int = 5,
     ) -> BenchmarkResult:
-        """Synchronous wrapper around run_single_benchmark."""
+        """Synchronous wrapper around run_single_benchmark.
+
+        Args:
+            endpoint_name: Name of the endpoint being benchmarked.
+            endpoint_url: URL of the LLM endpoint.
+            model_name: Name of the model to use.
+            prompt: The prompt to send for inference.
+            num_requests: Number of requests to make.
+            concurrency: Maximum number of concurrent requests.
+
+        Returns:
+            BenchmarkResult containing all measurements.
+        """
         return asyncio.run(
             self.run_single_benchmark(
                 endpoint_name=endpoint_name,
