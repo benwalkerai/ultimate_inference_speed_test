@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, render_template
 from flask_cors import CORS
 
 from benchmark import BenchmarkEngine
@@ -50,48 +50,76 @@ def create_endpoint():
 
 @app.post("/api/run-benchmark")
 def run_benchmark():
-    """Run a benchmark against a configured endpoint."""
+    """Run a benchmark against one or more configured endpoints."""
     data = request.get_json(force=True) or {}
-    endpoint_name = data.get("endpoint_name")
     num_requests = int(data.get("num_requests", 10))
     concurrency = int(data.get("concurrency", 5))
-    prompt = data.get("prompt")
+    prompt = data.get("prompt") or "Explain quantum computing in one paragraph."
+    endpoints_in = data.get("endpoints") or []
+    single_name = data.get("endpoint_name")
 
-    if not endpoint_name:
-        return jsonify({"error": "endpoint_name is required"}), 400
+    if single_name and not endpoints_in:
+        endpoints_in = [{"name": single_name}]
 
-    endpoint = Endpoint.query.filter_by(name=endpoint_name, is_active=True).first()
-    if not endpoint:
-        return jsonify({"error": f"Active endpoint '{endpoint_name}' not found"}), 404
+    if not endpoints_in:
+        return jsonify({"error": "endpoint_name or endpoints is required"}), 400
 
-    if not prompt:
-        prompt = "Explain quantum computing in one paragraph."
+    summaries = []
+    for ep in endpoints_in:
+        ep_name = ep.get("name")
+        ep_url = ep.get("url")
+        ep_model = ep.get("model")
 
-    result = engine.run_sync(
-        endpoint_name=endpoint.name,
-        endpoint_url=endpoint.url,
-        model_name=endpoint.model_name,
-        prompt=prompt,
-        num_requests=num_requests,
-        concurrency=concurrency,
-    )
+        if not ep_name:
+            continue
 
-    # Persist each request as a Result row
-    for i in range(result.num_requests):
-        row = Result(
-            endpoint_id=endpoint.id,
-            ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
-            latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
-            tokens_generated=result.tokens_generated[i] if i < len(result.tokens_generated) else None,
-            input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
-            output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
-            success=result.success[i] if i < len(result.success) else False,
-            error_message=result.errors[i] if i < len(result.errors) else None,
+        endpoint = Endpoint.query.filter_by(name=ep_name, is_active=True).first()
+        if not endpoint:
+            summaries.append({"endpoint_name": ep_name, "error": "not found or inactive"})
+            continue
+
+        url = ep_url or endpoint.url
+        model = ep_model or endpoint.model_name
+
+        result = engine.run_sync(
+            endpoint_name=endpoint.name,
+            endpoint_url=url,
+            model_name=model,
+            prompt=prompt,
+            num_requests=num_requests,
+            concurrency=concurrency,
         )
-        db.session.add(row)
-    db.session.commit()
 
-    return jsonify({"summary": result.summary()}), 200
+        # Persist each request as a Result row
+        for i in range(result.num_requests):
+            row = Result(
+                endpoint_id=endpoint.id,
+                ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
+                latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
+                tokens_generated=result.tokens_generated[i] if i < len(result.tokens_generated) else None,
+                input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
+                output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
+                success=result.success[i] if i < len(result.success) else False,
+                error_message=result.errors[i] if i < len(result.errors) else None,
+            )
+            db.session.add(row)
+        db.session.commit()
+
+        summaries.append(result.summary())
+
+    return jsonify({"summaries": summaries}), 200
+
+
+@app.get("/")
+def index():
+    """Serve the benchmark configuration page."""
+    return render_template("index.html")
+
+
+@app.get("/results")
+def results_page():
+    """Serve the results dashboard page."""
+    return render_template("results.html")
 
 
 @app.get("/api/results")

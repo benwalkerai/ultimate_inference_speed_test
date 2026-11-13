@@ -4,395 +4,496 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Inference Benchmark Tool</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="{{ url_for('static', filename='charts.js') }}"></script>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Inference Benchmark Tool</h1>
+            <p>Compare LLM endpoints side-by-side</p>
+        </header>
 
-    {{ url_for('static', filename='style.css') }}
-
-    <script defer
-            src="https://cdn.jsdelivr.net/npm/chart class="container">
-
-    <header>
-        <h1>Inference Benchmark Tool</h1>
-        <p>Compare LLM endpoints side-by-side</p>
-    </header>
-
-    <div class="card">
-
-        <h2>Benchmark Configuration</h2>
-
-        <div class="form-group">
-            <label>Prompt</label>
-
-            <textarea id="prompt"
-                      rows="6"
-                      placeholder="Enter benchmark prompt...">
-Explain quantum computing in simple terms.
-            </textarea>
-        </div>
-
-        <div class="row">
-
-            <div class="form-group">
-                <label>Requests</label>
-
-                <input
-                    type="number"
-                    id="requests"
-                    value="10"
-                    min="1">
+        <div class="card">
+            <div class="section-header">
+                <h2>Benchmark Configuration</h2>
+                <button class="btn-primary" onclick="togglePresets()">Load Presets</button>
             </div>
 
             <div class="form-group">
-                <label>Concurrency</label>
-
-                <input
-                    type="number"
-                    id="concurrency"
-                    value="2"
-                    min="1">
+                <label>Prompt</label>
+                <textarea id="prompt" rows="6" placeholder="Enter benchmark prompt...">
+Explain quantum computing in simple terms.</textarea>
             </div>
 
+            <div class="row">
+                <div class="form-group">
+                    <label>Requests</label>
+                    <input type="number" id="requests" value="10" min="1">
+                </div>
+                <div class="form-group">
+                    <label>Concurrency</label>
+                    <input type="number" id="concurrency" value="2" min="1">
+                </div>
+            </div>
         </div>
 
-    </div>
+        <div class="card">
+            <div class="section-header">
+                <h2>Endpoints</h2>
+                <div>
+                    <button class="btn-primary" onclick="addEndpoint()">Add Endpoint</button>
+                    <button class="btn-primary" onclick="importEndpoints()">Batch Import</button>
+                    <input type="file" id="endpointImport" accept=".json" style="display: none" onchange="handleFileImport(this)">
+                </div>
+            </div>
 
-    <div class="card">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Name</th>
+                        <th>URL</th>
+                        <th>Model</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody id="endpointTable">
+                </tbody>
+            </table>
 
-        <div class="section-header">
-            <h2>Endpoints</h2>
-
-            <button
-                class="btn-primary"
-                onclick="addEndpoint()">
-                Add Endpoint
-            </button>
+            <div style="margin-top: 16px;">
+                <button class="btn-primary" onclick="saveEndpoints()">Save to Database</button>
+                <button class="btn-primary" onclick="loadEndpointsFromDb()">Load from Database</button>
+            </div>
         </div>
 
-        <table>
+        <div class="action-panel">
+            <button id="runBtn" class="btn-run" onclick="runBenchmark()">Run Benchmark</button>
+            <button class="btn-primary" onclick="window.location.href='/results'">View Results</button>
+        </div>
 
-            <thead>
-            <tr>
-                <th>Name</th>
-                <th>URL</th>
-                <th>Model</th>
-                <th>Action</th>
-            </tr>
-            </thead>
-
-            <tbody id="endpointTable">
-            </tbody>
-
-        </table>
-
+        <div id="statusArea" class="hidden"></div>
+        <div id="resultsContainer"></div>
     </div>
-
-    <div class="action-panel">
-
-        <button
-            id="runBtn"
-            class="btn-run"
-            onclick="runBenchmark()">
-
-            Run Benchmark
-
-        </button>
-
-    </div>
-
-    <div id="statusArea" class="hidden">
-        Running benchmark...
-    </div>
-
-    <div id="resultsContainer"></div>
-
-</div>
 
 <script>
-
 let endpointCounter = 0;
+let chartInstance = null;
 
-function addEndpoint(
-    name="",
-    url="",
-    model=""
-) {
+// Load endpoints from localStorage on startup
+document.addEventListener('DOMContentLoaded', function() {
+    loadEndpointsFromStorage();
+    Chart.defaults.font.family = "'Inter', 'Segoe UI', Arial, sans-serif";
+    Chart.defaults.color = '#94a3b8';
+    Chart.defaults.borderColor = '#334155';
+});
 
+function addEndpoint(name = "", url = "", model = "") {
     endpointCounter++;
+    const id = endpointCounter;
 
     const row = document.createElement("tr");
+    row.dataset.id = id;
 
     row.innerHTML = `
-        <td>
-            <input class="endpoint-name"
-                value="${name}">
-        </td>
-
-        <td>
-            <input class="endpoint-url"
-                value="${url}">
-        </td>
-
-        <td>
-            <input class="endpoint-model"
-                value="${model}">
-        </td>
-
-        <td>
-            <button
-                class="btn-delete"
-                onclick="removeRow(this)">
-                Remove
-            </button>
-        </td>
+        <td><input class="endpoint-name" data-id="${id}" value="${name}" placeholder="Endpoint name"></td>
+        <td><input class="endpoint-url" data-id="${id}" value="${url}" placeholder="https://api.example.com/v1/chat/completions"></td>
+        <td><input class="endpoint-model" data-id="${id}" value="${model}" placeholder="gpt-4o"></td>
+        <td><button class="btn-delete" onclick="removeRow(this)">Remove</button></td>
     `;
 
-    document
-        .getElementById("endpointTable")
-        .appendChild(row);
+    document.getElementById("endpointTable").appendChild(row);
 }
 
 function removeRow(button) {
-
-    button
-        .parentElement
-        .parentElement
-        .remove();
+    button.parentElement.parentElement.remove();
 }
 
 function collectEndpoints() {
-
-    const rows = document.querySelectorAll(
-        "#endpointTable tr"
-    );
-
+    const rows = document.querySelectorAll("#endpointTable tr");
     const endpoints = [];
 
     rows.forEach(row => {
+        const name = row.querySelector(".endpoint-name").value.trim();
+        const url = row.querySelector(".endpoint-url").value.trim();
+        const model = row.querySelector(".endpoint-model").value.trim();
 
-        endpoints.push({
-
-            name:
-                row.querySelector(
-                    ".endpoint-name"
-                ).value,
-
-            url:
-                row.querySelector(
-                    ".endpoint-url"
-                ).value,
-
-            model:
-                row.querySelector(
-                    ".endpoint-model"
-                ).value
-        });
+        if (name && url && model) {
+            endpoints.push({
+                id: row.dataset.id,
+                name: name,
+                url: url,
+                model: model
+            });
+        }
     });
 
     return endpoints;
 }
 
-async function runBenchmark() {
-
-    const payload = {
-
-        prompt:
-            document.getElementById(
-                "prompt"
-            ).value,
-
-        requests:
-            document.getElementById(
-                "requests"
-            ).value,
-
-        concurrency:
-            document.getElementById(
-                "concurrency"
-            ).value,
-
-        endpoints:
-            collectEndpoints()
-    };
-
-    document
-        .getElementById("statusArea")
-        .classList
-        .remove("hidden");
-
-    document
-        .getElementById("statusArea")
-        .innerText =
-        "Running benchmark...";
-
-    document
-        .getElementById("runBtn")
-        .disabled = true;
-
-    try {
-
-        const response =
-            await fetch(
-                "/api/run-benchmark",
-                {
-                    method:"POST",
-                    headers:{
-                        "Content-Type":
-                        "application/json"
-                    },
-                    body:
-                        JSON.stringify(payload)
-                }
-            );
-
-        const data =
-            await response.json();
-
-        renderResults(
-            data.results
-        );
-
-        document
-            .getElementById("statusArea")
-            .innerText =
-            "Completed";
-
-    } catch(error) {
-
-        console.error(error);
-
-        document
-            .getElementById(
-                "statusArea"
-            )
-            .innerText =
-            "Benchmark failed";
-    }
-
-    document
-        .getElementById("runBtn")
-        .disabled = false;
+function saveEndpointsToStorage() {
+    const endpoints = collectEndpoints();
+    localStorage.setItem('benchmark_endpoints', JSON.stringify(endpoints));
 }
 
-function renderResults(results) {
+function loadEndpointsFromStorage() {
+    const saved = localStorage.getItem('benchmark_endpoints');
+    if (saved) {
+        try {
+            const endpoints = JSON.parse(saved);
+            endpoints.forEach(ep => addEndpoint(ep.name, ep.url, ep.model));
+        } catch (e) {
+            console.error('Failed to load endpoints from storage:', e);
+        }
+    }
+}
 
-    const container =
-        document.getElementById(
-            "resultsContainer"
-        );
-
-    container.innerHTML = "";
-
-    let chartLabels = [];
-    let ttftData = [];
-    let latencyData = [];
-    let tpsData = [];
-
-    results.forEach(result => {
-
-        chartLabels.push(
-            result.endpoint
-        );
-
-        ttftData.push(
-            result.avg_ttft_ms
-        );
-
-        latencyData.push(
-            result.avg_latency_ms
-        );
-
-        tpsData.push(
-            result.avg_tps
-        );
-
-        container.innerHTML += `
-
-            <div class="card result-card">
-
-                <h3>${result.endpoint}</h3>
-
-                <div class="metric-grid">
-
-                    <div>
-                        <span>Avg TTFT</span>
-                        <h2>${result.avg_ttft_ms} ms</h2>
-                    </div>
-
-                    <div>
-                        <span>Latency</span>
-                        <h2>${result.avg_latency_ms} ms</h2>
-                    </div>
-
-                    <div>
-                        <span>TPS</span>
-                        <h2>${result.avg_tps}</h2>
-                    </div>
-
-                    <div>
-                        <span>Success</span>
-                        <h2>${result.success_rate}%</h2>
-                    </div>
-
-                    <div>
-                        <span>P95</span>
-                        <h2>${result.p95_latency}</h2>
-                    </div>
-
-                    <div>
-                        <span>Requests</span>
-                        <h2>${result.total_requests}</h2>
-                    </div>
-
-                </div>
-
-            </div>
-        `;
+function saveEndpoints() {
+    saveEndpointsToStorage();
+    const endpoints = collectEndpoints();
+    fetch('/api/endpoints', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(endpoints.map(ep => ({
+            name: ep.name,
+            url: ep.url,
+            model_name: ep.model
+        })))
+    })
+    .then(r => r.json())
+    .then(() => {
+        showStatus('Endpoints saved to database!', 'success');
+    })
+    .catch(err => {
+        showStatus('Failed to save endpoints: ' + err.message, 'error');
     });
+}
+
+function loadEndpointsFromDb() {
+    fetch('/api/endpoints')
+    .then(r => r.json())
+    .then(data => {
+        document.getElementById('endpointTable').innerHTML = '';
+        endpointCounter = 0;
+        if (data.endpoints && data.endpoints.length > 0) {
+            data.endpoints.forEach(ep => addEndpoint(ep.name, ep.url, ep.model_name));
+        }
+        showStatus('Endpoints loaded from database!', 'success');
+    })
+    .catch(err => {
+        showStatus('Failed to load endpoints: ' + err.message, 'error');
+    });
+}
+
+// Preset endpoints
+const PRESETS = [
+    { name: "OpenAI GPT-4", url: "https://api.openai.com/v1/chat/completions", model: "gpt-4o" },
+    { name: "Anthropic Claude", url: "https://api.anthropic.com/v1/messages", model: "claude-3-5-sonnet" },
+    { name: "Local Llama", url: "http://localhost:8080/v1/chat/completions", model: "llama-3-70b" },
+    { name: "Azure OpenAI", url: "https://your-azure-endpoint.openai.azure.com/openai/deployments/gpt-4/chat/completions?api-version=2023-05-15", model: "gpt-4" }
+];
+
+function togglePresets() {
+    if (document.getElementById('endpointTable').children.length === 0) {
+        PRESETS.forEach(preset => addEndpoint(preset.name, preset.url, preset.model));
+        showStatus('Preset endpoints loaded!', 'success');
+    } else {
+        document.getElementById('endpointTable').innerHTML = '';
+        endpointCounter = 0;
+        showStatus('Cleared endpoints', 'info');
+    }
+}
+
+// Batch import functionality
+function importEndpoints() {
+    document.getElementById('endpointImport').click();
+}
+
+function handleFileImport(input) {
+    const file = input.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = function(e) {
+        try {
+            const data = JSON.parse(e.target.result);
+            document.getElementById('endpointTable').innerHTML = '';
+            endpointCounter = 0;
+
+            if (Array.isArray(data)) {
+                data.forEach(ep => addEndpoint(ep.name, ep.url, ep.model || ep.model_name));
+                showStatus('Batch import successful!', 'success');
+            } else {
+                showStatus('Invalid format. Expected an array of endpoints.', 'error');
+            }
+        } catch (err) {
+            showStatus('Failed to parse JSON: ' + err.message, 'error');
+        }
+        input.value = '';
+    };
+    reader.readAsText(file);
+}
+
+function showStatus(message, type = 'info') {
+    const statusArea = document.getElementById('statusArea');
+    statusArea.innerText = message;
+    statusArea.classList.remove('hidden');
+
+    if (type === 'success') {
+        statusArea.style.background = 'rgba(34,197,94,.10)';
+        statusArea.style.borderColor = 'rgba(34,197,94,.30)';
+    } else if (type === 'error') {
+        statusArea.style.background = 'rgba(239,68,68,.10)';
+        statusArea.style.borderColor = 'rgba(239,68,68,.30)';
+    } else {
+        statusArea.style.background = 'rgba(56,189,248,.10)';
+        statusArea.style.borderColor = 'rgba(56,189,248,.30)';
+    }
+
+    setTimeout(() => {
+        statusArea.classList.add('hidden');
+    }, 3000);
+}
+
+async function runBenchmark() {
+    const payload = {
+        prompt: document.getElementById("prompt").value,
+        requests: parseInt(document.getElementById("requests").value) || 10,
+        concurrency: parseInt(document.getElementById("concurrency").value) || 2,
+        endpoints: collectEndpoints()
+    };
+
+    const statusArea = document.getElementById('statusArea');
+    const runBtn = document.getElementById('runBtn');
+
+    if (payload.endpoints.length === 0) {
+        showStatus('Please add at least one endpoint', 'error');
+        return;
+    }
+
+    statusArea.innerText = 'Running benchmark...';
+    statusArea.classList.remove('hidden');
+    statusArea.style.background = 'rgba(56,189,248,.10)';
+    statusArea.style.borderColor = 'rgba(56,189,248,.30)';
+    runBtn.disabled = true;
+
+    try {
+        const response = await fetch('/api/run-benchmark', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload)
+        });
+
+        const data = await response.json();
+
+        if (response.ok) {
+            renderResults(data.summary);
+            showStatus('Benchmark completed successfully!', 'success');
+        } else {
+            throw new Error(data.error || 'Benchmark failed');
+        }
+    } catch (error) {
+        console.error(error);
+        statusArea.innerText = 'Benchmark failed: ' + error.message;
+        statusArea.style.background = 'rgba(239,68,68,.10)';
+        statusArea.style.borderColor = 'rgba(239,68,68,.30)';
+    } finally {
+        runBtn.disabled = false;
+        setTimeout(() => statusArea.classList.add('hidden'), 3000);
+    }
+}
+
+function renderResults(summary) {
+    const container = document.getElementById('resultsContainer');
+    container.innerHTML = '';
+
+    if (!summary || !summary.endpoint_name) {
+        container.innerHTML = '<p>No results to display.</p>';
+        return;
+    }
+
+    const { ttft_ms, latency_ms, tokens_per_second } = summary;
 
     container.innerHTML += `
+        <div class="card result-card">
+            <h3>${summary.endpoint_name}</h3>
+            <p style="color: #94a3b8; margin-bottom: 20px;">Model: ${summary.model_name}</p>
+
+            <div class="metric-grid">
+                <div>
+                    <span>TTFT - Min</span>
+                    <h2>${ttft_ms.min ? ttft_ms.min.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>TTFT - Mean</span>
+                    <h2>${ttft_ms.mean ? ttft_ms.mean.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>TTFT - P50</span>
+                    <h2>${ttft_ms.p50 ? ttft_ms.p50.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>TTFT - P95</span>
+                    <h2>${ttft_ms.p95 ? ttft_ms.p95.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>TTFT - P99</span>
+                    <h2>${ttft_ms.p99 ? ttft_ms.p99.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>Latency - Min</span>
+                    <h2>${latency_ms.min ? latency_ms.min.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>Latency - Mean</span>
+                    <h2>${latency_ms.mean ? latency_ms.mean.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>Latency - P50</span>
+                    <h2>${latency_ms.p50 ? latency_ms.p50.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>Latency - P95</span>
+                    <h2>${latency_ms.p95 ? latency_ms.p95.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>Latency - P99</span>
+                    <h2>${latency_ms.p99 ? latency_ms.p99.toFixed(2) : 'N/A'} ms</h2>
+                </div>
+                <div>
+                    <span>TPS - Mean</span>
+                    <h2>${tokens_per_second.mean ? tokens_per_second.mean.toFixed(2) : 'N/A'} tokens/s</h2>
+                </div>
+                <div>
+                    <span>Requests</span>
+                    <h2>${summary.num_requests}</h2>
+                </div>
+                <div>
+                    <span>Concurrency</span>
+                    <h2>${summary.concurrency}</h2>
+                </div>
+                <div>
+                    <span>Success Rate</span>
+                    <h2>${(summary.success_rate * 100).toFixed(1)}%</h2>
+                </div>
+            </div>
+
+            <div style="margin-top: 24px; display: flex; gap: 10px; flex-wrap: wrap;">
+                <button class="btn-primary" onclick="exportResults('json')">Export JSON</button>
+                <button class="btn-primary" onclick="exportResults('csv')">Export CSV</button>
+            </div>
+        </div>
+
         <div class="card">
             <canvas id="resultsChart"></canvas>
         </div>
+
+        <div class="card">
+            <h2>Detailed Results</h2>
+            <div style="overflow-x: auto;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Request</th>
+                            <th>TTFT (ms)</th>
+                            <th>Latency (ms)</th>
+                            <th>TPS</th>
+                            <th>Success</th>
+                        </tr>
+                    </thead>
+                    <tbody id="resultsTableBody"></tbody>
+                </table>
+            </div>
+        </div>
     `;
 
-    const ctx =
-        document
-            .getElementById(
-                "resultsChart"
-            );
+    // Render results table
+    const resultsTableBody = document.getElementById('resultsTableBody');
+    if (summary.num_requests) {
+        const requests = Array.from({length: summary.num_requests}, (_, i) => i);
+        const ttftData = summary.ttft_ms;
+        const latencyData = summary.latency_ms;
+        const tpsData = summary.tokens_per_second;
 
-    new Chart(ctx, {
+        requests.forEach((_, i) => {
+            const row = document.createElement('tr');
+            row.innerHTML = `
+                <td>${i + 1}</td>
+                <td>${ttftData && ttftData[i] !== null ? ttftData[i].toFixed(2) : 'N/A'}</td>
+                <td>${latencyData && latencyData[i] !== null ? latencyData[i].toFixed(2) : 'N/A'}</td>
+                <td>${tpsData && tpsData[i] !== null ? tpsData[i].toFixed(2) : 'N/A'}</td>
+                <td>${summary.success[i] !== undefined ? (summary.success[i] ? '✓' : '✗') : '-'}</td>
+            `;
+            resultsTableBody.appendChild(row);
+        });
+    }
 
-        type: 'bar',
-
-        data: {
-
-            labels: chartLabels,
-
-            datasets: [
-            {
-                label: 'TTFT (ms)',
-                data: ttftData
-            },
-            {
-                label: 'Latency (ms)',
-                data: latencyData
-            },
-            {
-                label: 'TPS',
-                data: tpsData
-            }
-            ]
+    // Create chart using charts.js utility
+    const ctx = document.getElementById('resultsChart');
+    if (ctx) {
+        if (chartInstance) {
+            chartInstance.destroy();
         }
-    });
+
+        chartInstance = ChartConfiguration(ctx, {
+            labels: ['TTFT', 'Latency', 'TPS'],
+            datasets: [
+                {
+                    label: 'Values',
+                    data: [
+                        ttft_ms.mean || 0,
+                        latency_ms.mean || 0,
+                        tokens_per_second.mean || 0
+                    ],
+                    backgroundColor: ['#38bdf8', '#22c55e', '#f59e0b']
+                }
+            ]
+        });
+    }
+
+    saveEndpointsToStorage();
 }
 
-addEndpoint(
-    "Azure OpenAI",
-    "https://endpoint-url",
-    "gpt-4o"
-);
+function exportResults(format) {
+    const summary = JSON.parse(localStorage.getItem('benchmark_summary') || '{}');
 
+    if (format === 'json') {
+        const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(summary, null, 2));
+        const downloadAnchorNode = document.createElement('a');
+        downloadAnchorNode.setAttribute('href', dataStr);
+        downloadAnchorNode.setAttribute('download', 'benchmark_results.json');
+        document.body.appendChild(downloadAnchorNode);
+        downloadAnchorNode.click();
+        downloadAnchorNode.remove();
+    } else if (format === 'csv') {
+        let csv = 'Metric,Value\n';
+        csv += `Endpoint,${summary.endpoint_name || ''}\n`;
+        csv += `Model,${summary.model_name || ''}\n`;
+        csv += `Num Requests,${summary.num_requests || ''}\n`;
+        csv += `Concurrency,${summary.concurrency || ''}\n`;
+        csv += `Success Rate,${summary.success_rate || ''}\n`;
+        csv += `TTFT Min,${ttft_ms.min || ''}\n`;
+        csv += `TTFT Mean,${ttft_ms.mean || ''}\n`;
+        csv += `TTFT P50,${ttft_ms.p50 || ''}\n`;
+        csv += `TTFT P95,${ttft_ms.p95 || ''}\n`;
+        csv += `TTFT P99,${ttft_ms.p99 || ''}\n`;
+        csv += `Latency Min,${latency_ms.min || ''}\n`;
+        csv += `Latency Mean,${latency_ms.mean || ''}\n`;
+        csv += `Latency P50,${latency_ms.p50 || ''}\n`;
+        csv += `Latency P95,${latency_ms.p95 || ''}\n`;
+        csv += `Latency P99,${latency_ms.p99 || ''}\n`;
+        csv += `TPS Mean,${tokens_per_second.mean || ''}\n`;
+
+        const dataStr = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
+        const downloadAnchorNode = document.createElement('a');
+        downloadAnchorNode.setAttribute('href', dataStr);
+        downloadAnchorNode.setAttribute('download', 'benchmark_results.csv');
+        document.body.appendChild(downloadAnchorNode);
+        downloadAnchorNode.click();
+        downloadAnchorNode.remove();
+    }
+}
 </script>
-
 </body>
 </html>

@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Benchmark Results - Inference Speed Test</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="{{ url_for('static', filename='charts.js') }}"></script>
+    <style>
+        .comparison-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 20px;
+        }
+        .comparison-table th, .comparison-table td {
+            padding: 12px;
+            text-align: left;
+            border-bottom: 1px solid rgba(255,255,255,0.05);
+        }
+        .comparison-table th {
+            background: #111827;
+            color: var(--text-secondary);
+        }
+        .comparison-table tr:hover {
+            background: rgba(255,255,255,0.02);
+        }
+        .filter-bar {
+            display: flex;
+            gap: 15px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+        .filter-bar select, .filter-bar input {
+            padding: 10px;
+            background: #111827;
+            border: 1px solid var(--border);
+            color: white;
+            border-radius: 8px;
+        }
+        .export-buttons {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+        .chart-container {
+            height: 400px;
+        }
+        .endpoint-selector {
+            display: flex;
+            gap: 20px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+        }
+        .endpoint-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+            min-width: 200px;
+            flex: 1;
+        }
+        .endpoint-card h3 {
+            margin-bottom: 10px;
+            color: var(--accent);
+        }
+        .endpoint-card .metric {
+            display: flex;
+            justify-content: space-between;
+            padding: 8px 0;
+            border-bottom: 1px solid rgba(255,255,255,0.05);
+        }
+        .endpoint-card .metric:last-child {
+            border-bottom: none;
+        }
+        .endpoint-card .metric-name {
+            color: var(--text-secondary);
+        }
+        .endpoint-card .metric-value {
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Benchmark Results</h1>
+            <p>Compare and analyze performance data</p>
+        </header>
+
+        <div class="card">
+            <div class="filter-bar">
+                <select id="endpointFilter">
+                    <option value="all">All Endpoints</option>
+                </select>
+                <input type="number" id="limitInput" value="50" placeholder="Limit" style="width: 100px;">
+                <button class="btn-primary" onclick="loadResults()">Load Results</button>
+                <button class="btn-primary" onclick="refreshAllData()">Refresh All</button>
+            </div>
+
+            <div class="export-buttons">
+                <button class="btn-primary" onclick="exportAllResults('json')">Export All JSON</button>
+                <button class="btn-primary" onclick="exportAllResults('csv')">Export All CSV</button>
+                <button class="btn-primary" onclick="window.print()">Print</button>
+            </div>
+        </div>
+
+        <div id="resultsContainer"></div>
+    </div>
+
+<script>
+let chartInstance = null;
+let allResults = [];
+
+document.addEventListener('DOMContentLoaded', function() {
+    Chart.defaults.font.family = "'Inter', 'Segoe UI', Arial, sans-serif";
+    Chart.defaults.color = '#94a3b8';
+    Chart.defaults.borderColor = '#334155';
+    loadResults();
+    loadEndpointsForFilter();
+});
+
+async function loadEndpointsForFilter() {
+    try {
+        const response = await fetch('/api/endpoints');
+        const data = await response.json();
+        const filter = document.getElementById('endpointFilter');
+
+        if (data.endpoints && data.endpoints.length > 0) {
+            data.endpoints.forEach(ep => {
+                const option = document.createElement('option');
+                option.value = ep.name;
+                option.textContent = ep.name;
+                filter.appendChild(option);
+            });
+        }
+    } catch (err) {
+        console.error('Failed to load endpoints:', err);
+    }
+}
+
+async function loadResults() {
+    const endpoint = document.getElementById('endpointFilter').value;
+    const limit = parseInt(document.getElementById('limitInput').value) || 50;
+
+    let url = `/api/results?limit=${limit}`;
+    if (endpoint !== 'all') {
+        url += `&endpoint_name=${encodeURIComponent(endpoint)}`;
+    }
+
+    try {
+        const response = await fetch(url);
+        const data = await response.json();
+
+        if (data.results) {
+            allResults = data.results;
+            renderResults(data.results);
+            showStatus('Results loaded successfully!', 'success');
+        } else {
+            document.getElementById('resultsContainer').innerHTML = '<p>No results found.</p>';
+        }
+    } catch (err) {
+        console.error('Failed to load results:', err);
+        document.getElementById('resultsContainer').innerHTML = `
+            <div class="card">
+                <p style="color: var(--danger)">Error loading results: ${err.message}</p>
+            </div>
+        `;
+    }
+}
+
+async function refreshAllData() {
+    await loadResults();
+    await loadEndpointsForFilter();
+    showStatus('All data refreshed!', 'success');
+}
+
+function showStatus(message, type = 'info') {
+    const existingStatus = document.querySelector('.status-message');
+    if (existingStatus) existingStatus.remove();
+
+    const statusDiv = document.createElement('div');
+    statusDiv.className = 'status-message card';
+    statusDiv.style.marginTop = '20px';
+    statusDiv.style.padding = '16px';
+
+    if (type === 'success') {
+        statusDiv.style.borderLeft = '4px solid var(--success)';
+    } else if (type === 'error') {
+        statusDiv.style.borderLeft = '4px solid var(--danger)';
+    } else {
+        statusDiv.style.borderLeft = '4px solid var(--accent)';
+    }
+
+    statusDiv.textContent = message;
+    document.querySelector('.container').appendChild(statusDiv);
+
+    setTimeout(() => statusDiv.remove(), 3000);
+}
+
+function renderResults(results) {
+    const container = document.getElementById('resultsContainer');
+    container.innerHTML = '';
+
+    if (results.length === 0) {
+        container.innerHTML = '<div class="card"><p>No results found.</p></div>';
+        return;
+    }
+
+    // Group results by endpoint
+    const grouped = {};
+    results.forEach(r => {
+        const epName = r.endpoint_name || 'Unknown';
+        if (!grouped[epName]) grouped[epName] = [];
+        grouped[epName].push(r);
+    });
+
+    // Create comparison cards for each endpoint
+    Object.keys(grouped).forEach(epName => {
+        const epResults = grouped[epName];
+        const stats = calculateStats(epResults);
+
+        container.innerHTML += `
+            <div class="card">
+                <div class="section-header">
+                    <h2>${epName}</h2>
+                    <div>
+                        <span style="color: var(--text-secondary); margin-right: 20px;">
+                            Total Runs: ${epResults.length}
+                        </span>
+                        <span style="color: var(--success); font-weight: bold;">
+                            Success Rate: ${(stats.successRate * 100).toFixed(1)}%
+                        </span>
+                    </div>
+                </div>
+
+                <div class="endpoint-card">
+                    <div class="metric">
+                        <span class="metric-name">Avg TTFT</span>
+                        <span class="metric-value">${stats.avgTTFT.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">TTFT P50</span>
+                        <span class="metric-value">${stats.p50TTFT.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">TTFT P95</span>
+                        <span class="metric-value">${stats.p95TTFT.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">TTFT P99</span>
+                        <span class="metric-value">${stats.p99TTFT.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">Avg Latency</span>
+                        <span class="metric-value">${stats.avgLatency.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">Latency P50</span>
+                        <span class="metric-value">${stats.p50Latency.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">Latency P95</span>
+                        <span class="metric-value">${stats.p95Latency.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">Latency P99</span>
+                        <span class="metric-value">${stats.p99Latency.toFixed(2)} ms</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">Avg TPS</span>
+                        <span class="metric-value">${stats.avgTPS.toFixed(2)} tokens/s</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">Min TPS</span>
+                        <span class="metric-value">${stats.minTPS.toFixed(2)} tokens/s</span>
+                    </div>
+                    <div class="metric">
+                        <span class="metric-name">Max TPS</span>
+                        <span class="metric-value">${stats.maxTPS.toFixed(2)} tokens/s</span>
+                    </div>
+                </div>
+
+                <div class="chart-container" style="margin-top: 20px;">
+                    <canvas id="chart-${epName.replace(/[^a-z0-9]/gi, '_')}"></canvas>
+                </div>
+            </div>
+        `;
+    });
+
+    // Create comparison table
+    container.innerHTML += `
+        <div class="card">
+            <div class="section-header">
+                <h2>Comparison Table</h2>
+                <button class="btn-primary" onclick="exportAllResults('csv')">Export Comparison</button>
+            </div>
+            <div style="overflow-x: auto;">
+                <table class="comparison-table">
+                    <thead>
+                        <tr>
+                            <th>Endpoint</th>
+                            <th>Runs</th>
+                            <th>Success Rate</th>
+                            <th>Avg TTFT</th>
+                            <th>TTFT P95</th>
+                            <th>Avg Latency</th>
+                            <th>Latency P95</th>
+                            <th>Avg TPS</th>
+                            <th>Min TPS</th>
+                            <th>Max TPS</th>
+                        </tr>
+                    </thead>
+                    <tbody id="comparisonTableBody"></tbody>
+                </table>
+            </div>
+        </div>
+    `;
+
+    // Populate comparison table
+    const tbody = document.getElementById('comparisonTableBody');
+    Object.keys(grouped).forEach(epName => {
+        const epResults = grouped[epName];
+        const stats = calculateStats(epResults);
+
+        const row = document.createElement('tr');
+        row.innerHTML = `
+            <td><strong>${epName}</strong></td>
+            <td>${epResults.length}</td>
+            <td>${(stats.successRate * 100).toFixed(1)}%</td>
+            <td>${stats.avgTTFT.toFixed(2)} ms</td>
+            <td>${stats.p95TTFT.toFixed(2)} ms</td>
+            <td>${stats.avgLatency.toFixed(2)} ms</td>
+            <td>${stats.p95Latency.toFixed(2)} ms</td>
+            <td>${stats.avgTPS.toFixed(2)}</td>
+            <td>${stats.minTPS.toFixed(2)}</td>
+            <td>${stats.maxTPS.toFixed(2)}</td>
+        `;
+        tbody.appendChild(row);
+    });
+
+    // Create charts for each endpoint
+    Object.keys(grouped).forEach(epName => {
+        const epResults = grouped[epName];
+        const canvasId = `chart-${epName.replace(/[^a-z0-9]/gi, '_')}`;
+        const canvas = document.getElementById(canvasId);
+
+        if (canvas) {
+            const ctx = canvas.getContext('2d');
+
+            // Get recent 10 results for time series
+            const recentResults = epResults.slice(-10);
+
+            ChartConfiguration(ctx, {
+                type: 'bar',
+                data: {
+                    labels: recentResults.map((_, i) => `Run ${epResults.length - 10 + i + 1}`),
+                    datasets: [
+                        {
+                            label: 'TTFT (ms)',
+                            data: recentResults.map(r => r.ttft_ms || 0),
+                            backgroundColor: '#38bdf8'
+                        },
+                        {
+                            label: 'Latency (ms)',
+                            data: recentResults.map(r => r.latency_ms || 0),
+                            backgroundColor: '#22c55e'
+                        },
+                        {
+                            label: 'TPS',
+                            data: recentResults.map(r => {
+                                if (!r.ttft_ms || !r.latency_ms) return 0;
+                                return r.tokens_generated ? (r.tokens_generated / (r.latency_ms / 1000)) : 0;
+                            }),
+                            backgroundColor: '#f59e0b'
+                        }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: {
+                            beginAtZero: true,
+                            grid: { color: 'rgba(255,255,255,0.05)' }
+                        }
+                    },
+                    plugins: {
+                        tooltip: {
+                            backgroundColor: 'rgba(30,41,59,0.95)',
+                            titleColor: '#f8fafc',
+                            bodyColor: '#f8fafc',
+                            borderColor: '#334155',
+                            borderWidth: 1
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+function calculateStats(results) {
+    const ttftValues = results.map(r => r.ttft_ms).filter(v => v !== null && v !== undefined);
+    const latencyValues = results.map(r => r.latency_ms).filter(v => v !== null && v !== undefined);
+    const tpsValues = results.map(r => {
+        if (!r.ttft_ms || !r.latency_ms) return null;
+        return r.tokens_generated ? (r.tokens_generated / (r.latency_ms / 1000)) : null;
+    }).filter(v => v !== null && v !== undefined);
+
+    const successCount = results.filter(r => r.success).length;
+
+    function percentile(arr, p) {
+        if (arr.length === 0) return 0;
+        const sorted = [...arr].sort((a, b) => a - b);
+        const index = Math.ceil((p / 100) * sorted.length) - 1;
+        return sorted[Math.max(0, index)];
+    }
+
+    return {
+        successRate: successCount / results.length,
+        avgTTFT: ttftValues.length ? ttftValues.reduce((a, b) => a + b, 0) / ttftValues.length : 0,
+        p50TTFT: percentile(ttftValues, 50),
+        p95TTFT: percentile(ttftValues, 95),
+        p99TTFT: percentile(ttftValues, 99),
+        avgLatency: latencyValues.length ? latencyValues.reduce((a, b) => a + b, 0) / latencyValues.length : 0,
+        p50Latency: percentile(latencyValues, 50),
+        p95Latency: percentile(latencyValues, 95),
+        p99Latency: percentile(latencyValues, 99),
+        avgTPS: tpsValues.length ? tpsValues.reduce((a, b) => a + b, 0) / tpsValues.length : 0,
+        minTPS: tpsValues.length ? Math.min(...tpsValues) : 0,
+        maxTPS: tpsValues.length ? Math.max(...tpsValues) : 0
+    };
+}
+
+function exportAllResults(format) {
+    let data;
+
+    if (format === 'json') {
+        data = JSON.stringify(allResults, null, 2);
+        const blob = new Blob([data], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'benchmark_results.json';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+    } else if (format === 'csv') {
+        let csv = 'ID,Endpoint Name,Timestamp,TTFT (ms),Latency (ms),Tokens Generated,Input Tokens,Output Tokens,Success,Error\n';
+        allResults.forEach(r => {
+            csv += `${r.id},${r.endpoint_name},"${r.created_at}",${r.ttft_ms || ''},${r.latency_ms || ''},${r.tokens_generated || ''},${r.input_tokens || ''},${r.output_tokens || ''},${r.success},${(r.error_message || '').replace(/"/g, '""')}\n`;
+        });
+
+        const blob = new Blob([csv], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'benchmark_results.csv';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+    }
+}
+</script>
+</body>
+</html>
