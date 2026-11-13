@@ -2,18 +2,15 @@
 
 import os
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 
-if TYPE_CHECKING:
-    from flask_sqlalchemy.model import Model
-
-db = SQLAlchemy()
+db = SQLAlchemy()  # type: ignore
 
 
-class BenchmarkResult(db.Model):
+class BenchmarkResult(db.Model):  # type: ignore
     """Database model for storing benchmark results."""
 
     __tablename__ = "benchmark_results"

@@ -46,11 +46,11 @@ class BenchmarkResult:
         fail_count = len(self.success) - len(successes)
 
         ttft = [t for t in self.ttft_ms if t is not None]
-        latency = [l for l in self.latency_ms if l is not None]
+        latency = [lat for lat in self.latency_ms if lat is not None]
         tps_values = [
-            (t / (l / 1000.0))
-            for t, l in zip(self.tokens_generated, self.latency_ms)
-            if t is not None and l is not None and t > 0 and l > 0
+            (tokens / (lat / 1000.0))
+            for tokens, lat in zip(self.tokens_generated, self.latency_ms, strict=False)
+            if tokens is not None and lat is not None and tokens > 0 and lat > 0
         ]
 
         def stats(values: list[float]) -> dict[str, float | None]:

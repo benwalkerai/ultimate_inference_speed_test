@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         working-directory: inference-benchmark
         run: |
-          uv sync --extra dev
+          uv sync --dev
 
       - name: Run linter (ruff)
         working-directory: inference-benchmark

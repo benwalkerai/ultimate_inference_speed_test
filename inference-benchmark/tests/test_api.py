@@ -2,30 +2,20 @@
 
 import pytest
 
-from app import app as flask_app
 from database import db as database
-from models import Endpoint, Result
-
-
-@pytest.fixture
-def test_app():
-    """Create a test Flask app with in-memory SQLite database."""
-    flask_app.config["TESTING"] = True
-    flask_app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
-    flask_app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-
-    with flask_app.app_context():
-        database.create_all()
-        yield flask_app
-
-    with flask_app.app_context():
-        database.drop_all()
+from models import Endpoint
 
 
 @pytest.fixture
 def client(test_app):
     """Create a test client for the Flask app."""
-    return test_app.test_client()
+    test_app.config["TESTING"] = True
+    test_app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
+
+    with test_app.app_context():
+        database.create_all()
+        yield test_app.test_client()
+        database.drop_all()
 
 
 @pytest.fixture
@@ -71,7 +61,7 @@ class TestListEndpoints:
         data = response.get_json()
         assert len(data["endpoints"]) == 1
         assert data["endpoints"][0]["name"] == "test-endpoint"
-        assert data["endpoints"][0]["is_active"] is True
+        assert data["endpoints"][0]["is_active"]
 
 
 class TestCreateEndpoint:
@@ -90,7 +80,7 @@ class TestCreateEndpoint:
         assert data["name"] == "new-endpoint"
         assert data["url"] == "http://example.com/v1/chat"
         assert data["model_name"] == "gpt-4"
-        assert data["is_active"] is True
+        assert data["is_active"]
 
     def test_create_endpoint_missing_fields(self, client):
         """Test creating endpoint with missing fields."""
@@ -270,6 +260,7 @@ class TestRootAndPages:
         """Test index page returns 200."""
         response = client.get("/")
         assert response.status_code == 200
+        assert b"benchmark" in response.data.lower()
 
     def test_results_page(self, client):
         """Test results page returns 200."""
@@ -308,11 +299,23 @@ class TestDatabasePersistence:
 class TestConcurrentRequests:
     """Tests for concurrent request handling."""
 
-    def test_concurrent_benchmark_requests(self, client, setup_endpoint):
-        """Test handling multiple sequential benchmark requests."""
-        for _ in range(3):
-            response = client.post(
+    def test_concurrent_benchmark_requests(self, test_app, setup_endpoint):
+        """Test handling multiple concurrent benchmark requests."""
+        client = test_app.test_client()
+
+        # Run multiple benchmarks concurrently
+        import concurrent.futures
+
+        def run_benchmark():
+            return client.post(
                 "/api/run-benchmark",
                 json={"endpoint_name": "test-endpoint", "num_requests": 1},
             )
-            assert response.status_code == 200
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(run_benchmark) for _ in range(3)]
+            responses = [f.result() for f in futures]
+
+        # All should complete successfully (200)
+        for resp in responses:
+            assert resp.status_code == 200

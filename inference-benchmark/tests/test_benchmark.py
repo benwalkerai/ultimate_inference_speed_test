@@ -1,7 +1,6 @@
 """Unit tests for benchmark.py - TTFT calculation, latency percentiles, aggregation, and error handling."""
 
 import pytest
-import numpy as np
 
 from benchmark import BenchmarkResult, BenchmarkEngine
 

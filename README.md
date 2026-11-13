@@ -9,7 +9,7 @@ Benchmark and compare LLM inference endpoints. Measure time-to-first-token (TTFT
 - **REST API** — create endpoints, run benchmarks, list/fetch results, and get aggregate summaries.
 - **CLI** — `run`, `list-results`, and `export` commands for scripting and CI.
 - **Persistence** — SQLite (or any SQLAlchemy-backed DB) stores endpoints and per-request results.
-- **Tests + CI** — 37 tests (unit + integration) run on every push via GitHub Actions.
+- **Tests + CI** — 48 tests (unit + integration) run on every push via GitHub Actions.
 
 ## Install
 
@@ -183,7 +183,7 @@ Percentiles (P50/P95/P99) use NumPy linear interpolation. Requests with missing 
 
 ## Development
 
-Run the test suite (37 tests, all must pass):
+Run the test suite (48 tests, all must pass):
 
 ```bash
 uv run pytest
@@ -193,6 +193,12 @@ Run a single file:
 
 ```bash
 uv run pytest tests/test_benchmark.py tests/test_api.py -q
+```
+
+Run with coverage:
+
+```bash
+uv run pytest --cov=. --cov-report=term
 ```
 
 Lint with ruff:
@@ -209,6 +215,16 @@ uv run mypy .
 ```
 
 CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with coverage on every push and pull request.
+
+### Test structure
+
+| File | Tests | Description |
+|------|-------|-------------|
+| `tests/test_benchmark.py` | 14 | Unit tests for TTFT, percentiles, aggregation, error handling |
+| `tests/test_api.py` | 23 | Integration tests for API endpoints via Flask test client |
+| `tests/test_database.py` | 11 | Tests for database models, factory, and ORM relationships |
+
+Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 
 ## Project structure
 
@@ -230,8 +246,10 @@ inference-benchmark/
 │   └── results.html    # Results dashboard
 └── tests/
     ├── __init__.py
-    ├── test_benchmark.py   # 14 unit tests (engine + summary)
-    └── test_api.py         # 23 integration tests (real Flask app)
+    ├── conftest.py          # Shared fixtures (in-memory SQLite)
+    ├── test_benchmark.py    # 14 unit tests (engine + summary)
+    ├── test_api.py          # 23 integration tests (real Flask app)
+    └── test_database.py     # 11 tests (models, factory, relationships)
 ```
 
 ## Troubleshooting

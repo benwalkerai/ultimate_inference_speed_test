@@ -45,7 +45,7 @@ class ChartConfiguration {
                     text: config.title,
                     color: theme.text,
                     font: {
-                        family: "'Inter', 'Segoe UI', Arial, sans-serif',
+                        family: "'Inter', 'Segoe UI', Arial, sans-serif",
                         size: 16,
                         weight: 'bold'
                     }
@@ -80,7 +80,7 @@ class ChartConfiguration {
                     ticks: {
                         color: theme.text,
                         font: {
-                            family: "'Inter', 'Segoe UI', Arial, sans-serif'
+                            family: "'Inter', 'Segoe UI', Arial, sans-serif"
                         }
                     },
                     border: {
@@ -95,7 +95,7 @@ class ChartConfiguration {
                     ticks: {
                         color: theme.text,
                         font: {
-                            family: "'Inter', 'Segoe UI', Arial, sans-serif'
+                            family: "'Inter', 'Segoe UI', Arial, sans-serif"
                         },
                         callback: function(value) {
                             if (value >= 1000000) {

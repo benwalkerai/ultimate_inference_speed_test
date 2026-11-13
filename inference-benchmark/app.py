@@ -78,7 +78,7 @@ _cache: dict[str, tuple[float, object]] = {}
 CACHE_TTL = 30.0  # seconds
 
 
-def cache_get(key: str):
+def cache_get(key: str) -> object | None:
     if current_app.testing:
         return None
     entry = _cache.get(key)
@@ -91,7 +91,7 @@ def cache_get(key: str):
     return value
 
 
-def cache_set(key: str, value, ttl: float = CACHE_TTL) -> None:
+def cache_set(key: str, value: object, ttl: float = CACHE_TTL) -> None:
     if current_app.testing:
         return
     _cache[key] = (time.time() + ttl, value)
@@ -145,7 +145,7 @@ engine = BenchmarkEngine()
 
 @app.get("/health")
 @csrf.exempt
-def health() -> dict[str, str]:
+def health() -> Response:
     """Health check endpoint."""
     return jsonify({"status": "ok"})
 
@@ -284,7 +284,7 @@ def list_results() -> Response:
     if endpoint_name:
         query = query.filter(Endpoint.name == endpoint_name)
 
-    pagination = query.order_by(Result.created_at.desc()).paginate(
+    pagination = query.order_by(Result.created_at.desc()).paginate(  # type: ignore[attr-defined]
         page=page, per_page=per_page, error_out=False
     )
     return jsonify({
@@ -298,7 +298,7 @@ def list_results() -> Response:
 
 @app.get("/api/results/<int:result_id>")
 @csrf.exempt
-def get_result(result_id: int):
+def get_result(result_id: int) -> Response:
     """Get a single benchmark result by ID."""
     result = Result.query.get_or_404(result_id)
     return jsonify(result.to_dict())
