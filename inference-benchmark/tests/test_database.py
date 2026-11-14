@@ -1,6 +1,6 @@
 """Tests for database.py and models.py modules."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from database import create_app, init_db, db, BenchmarkResult as DatabaseBenchmarkResult
 from models import Endpoint, Result
@@ -34,7 +34,7 @@ class TestDatabaseModels:
             result.input_tokens = 20
             result.output_tokens = 80
             result.success = True
-            result.created_at = datetime.utcnow()
+            result.created_at = datetime.now(timezone.utc)
 
             data = result.to_dict()
             assert data["endpoint_name"] == "test"
@@ -101,8 +101,8 @@ class TestModelsEndpoint:
                 model_name="test-model",
                 is_active=True,
             )
-            endpoint.created_at = datetime.utcnow()
-            endpoint.updated_at = datetime.utcnow()
+            endpoint.created_at = datetime.now(timezone.utc)
+            endpoint.updated_at = datetime.now(timezone.utc)
 
             data = endpoint.to_dict()
             assert data["id"] == endpoint.id
@@ -157,7 +157,7 @@ class TestModelsResult:
                 success=True,
                 error_message=None,
             )
-            result.created_at = datetime.utcnow()
+            result.created_at = datetime.now(timezone.utc)
             db.session.add(result)
             db.session.commit()
 

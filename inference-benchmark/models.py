@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from database import db
 
@@ -17,9 +17,12 @@ class Endpoint(db.Model):  # type: ignore
     url: str = db.Column(db.String(500), nullable=False)  # type: ignore
     model_name: str = db.Column(db.String(100), nullable=False)  # type: ignore
     is_active: bool = db.Column(db.Boolean, default=True, nullable=False)  # type: ignore
-    created_at: datetime = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)  # type: ignore
+    created_at: datetime = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)  # type: ignore
     updated_at: datetime = db.Column(  # type: ignore
-        db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+        db.DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
     )
 
     results = db.relationship("Result", backref="endpoint", lazy="dynamic", cascade="all, delete-orphan")  # type: ignore
@@ -51,7 +54,7 @@ class Result(db.Model):  # type: ignore
     output_tokens: int | None = db.Column(db.Integer, nullable=True)  # type: ignore
     success: bool = db.Column(db.Boolean, default=False, nullable=False)  # type: ignore
     error_message: str | None = db.Column(db.Text, nullable=True)  # type: ignore
-    created_at: datetime = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)  # type: ignore
+    created_at: datetime = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)  # type: ignore
 
     def to_dict(self) -> dict[str, object]:
         return {
