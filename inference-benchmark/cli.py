@@ -220,7 +220,7 @@ def list_results(ctx: click.Context, endpoint: str | None, limit: int) -> None:
     click.echo("-" * 95)
     for r in results:
         click.echo(
-            f"{r.id:<6} {(r.endpoint_name or ''):<24} {(r.endpoint.model_name if r.endpoint else ''):<18} "
+            f"{r.id:<6} {(r.endpoint.name if r.endpoint else ''):<24} {(r.endpoint.model_name if r.endpoint else ''):<18} "
             f"{r.ttft_ms!s:<10} {r.latency_ms!s:<12} {r.tokens_generated!s:<8} "
             f"{'Yes' if r.success else 'No':<8} {r.created_at.isoformat() if r.created_at else ''}"
         )

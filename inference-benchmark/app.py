@@ -298,9 +298,11 @@ def list_results() -> Response:
 
 @app.get("/api/results/<int:result_id>")
 @csrf.exempt
-def get_result(result_id: int) -> Response:
+def get_result(result_id: int) -> tuple[Response, int] | Response:
     """Get a single benchmark result by ID."""
-    result = Result.query.get_or_404(result_id)
+    result = db.session.get(Result, result_id)
+    if result is None:
+        return jsonify({"error": f"Result with id {result_id} not found"}), 404
     return jsonify(result.to_dict())
 
 

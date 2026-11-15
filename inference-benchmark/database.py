@@ -1,7 +1,7 @@
 """Database models and application factory for the inference benchmark."""
 
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from flask import Flask
@@ -27,7 +27,7 @@ class BenchmarkResult(db.Model):  # type: ignore
     input_tokens: int | None = db.Column(db.Integer, nullable=True)
     output_tokens: int | None = db.Column(db.Integer, nullable=True)
     success: bool = db.Column(db.Boolean, default=False, nullable=False)
-    created_at: datetime = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_at: datetime = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the model instance to a dictionary."""
