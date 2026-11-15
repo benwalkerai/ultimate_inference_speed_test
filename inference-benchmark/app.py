@@ -300,7 +300,9 @@ def list_results() -> Response:
 @csrf.exempt
 def get_result(result_id: int) -> Response:
     """Get a single benchmark result by ID."""
-    result = Result.query.get_or_404(result_id)
+    result = db.session.get(Result, result_id)
+    if result is None:
+        return jsonify({"error": f"Result with id {result_id} not found"}), 404
     return jsonify(result.to_dict())
 
 
