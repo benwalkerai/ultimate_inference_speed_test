@@ -20,10 +20,7 @@ import json
 import re
 from typing import Any
 
-try:
-    import jsonschema
-except ImportError:  # pragma: no cover - dependency is declared in pyproject
-    jsonschema = None  # type: ignore[assignment]
+import jsonschema
 
 
 # ---------------------------------------------------------------------------
@@ -90,8 +87,6 @@ def run_check(check: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
         parsed = parse_json(content)
         if parsed is None:
             return {"name": name, "passed": False, "detail": "content is not valid JSON"}
-        if jsonschema is None:  # pragma: no cover
-            return {"name": name, "passed": False, "detail": "jsonschema not installed"}
         try:
             jsonschema.validate(parsed, check.get("schema") or {})
         except jsonschema.ValidationError as exc:
@@ -115,8 +110,6 @@ def run_check(check: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any]:
         args = parse_json(raw_args)
         if args is None:
             return {"name": name, "passed": False, "detail": f"arguments not valid JSON: {raw_args[:120]!r}"}
-        if jsonschema is None:  # pragma: no cover
-            return {"name": name, "passed": False, "detail": "jsonschema not installed"}
         try:
             jsonschema.validate(args, check.get("schema") or {})
         except jsonschema.ValidationError as exc:
