@@ -1,6 +1,10 @@
 """Unit tests for benchmark.py - TTFT calculation, latency percentiles, aggregation, and error handling."""
 
+import socket
+
+import aiohttp
 import pytest
+from aiohttp import web
 
 from benchmark import BenchmarkResult, BenchmarkEngine
 
@@ -195,7 +199,8 @@ class TestBenchmarkEngine:
 
         engine_default = BenchmarkEngine()
         assert engine_default.timeout == 120.0
-        assert engine_default.max_retries == 3
+        # Retries default to 0: benchmark runs report raw failure rates.
+        assert engine_default.max_retries == 0
 
     @pytest.mark.asyncio
     async def test_run_single_benchmark_invalid_url(self):
@@ -320,3 +325,203 @@ class TestEdgeCases:
         assert summary["ttft_ms"]["min"] is None
         assert summary["tokens_per_second"]["min"] is None
         assert len(summary["errors"]) == 3
+
+
+class TestSSEResponseParsing:
+    """Integration tests for _single_request against a real SSE server."""
+
+    @staticmethod
+    async def _start_sse_server(chunks: list[bytes], content_type: str = "text/event-stream"):
+        """Start a local aiohttp server that streams the given SSE chunks."""
+
+        async def handler(request: web.Request) -> web.StreamResponse:
+            resp = web.StreamResponse(headers={"Content-Type": content_type})
+            await resp.prepare(request)
+            for chunk in chunks:
+                await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        site = web.TCPSite(runner, "127.0.0.1", port)
+        await site.start()
+        return runner, port
+
+    @pytest.mark.asyncio
+    async def test_parses_content_usage_and_itl(self):
+        """TTFT from first content delta; tokens from usage; ITL between deltas."""
+        chunks = [
+            b'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":" world"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":" again"}}]}\n\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        runner, port = await self._start_sse_server(chunks)
+        try:
+            engine = BenchmarkEngine(timeout=10.0)
+            async with aiohttp.ClientSession() as session:
+                r = await engine._single_request(
+                    session,
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    "test-model",
+                    "say hi",
+                    0,
+                )
+            assert r["success"] is True
+            assert r["error"] is None
+            assert r["ttft_ms"] is not None and r["ttft_ms"] >= 0
+            # usage wins over content-based estimate
+            assert r["tokens_generated"] == 7
+            assert r["input_tokens"] == 12
+            assert r["output_tokens"] == 7
+            # three content deltas -> two inter-token gaps
+            assert len(r["itl_ms"]) == 2
+            assert all(v >= 0 for v in r["itl_ms"])
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_fallback_token_count_without_usage(self):
+        """Without usage, fall back to whitespace-split content estimate."""
+        chunks = [
+            b'data: {"choices":[{"delta":{"content":"one two three four"}}]}\n\n',
+            b'data: [DONE]\n\n',
+        ]
+        runner, port = await self._start_sse_server(chunks)
+        try:
+            engine = BenchmarkEngine(timeout=10.0)
+            async with aiohttp.ClientSession() as session:
+                r = await engine._single_request(
+                    session,
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    "test-model",
+                    "say hi",
+                    0,
+                )
+            assert r["success"] is True
+            assert r["tokens_generated"] == 4
+            assert r["input_tokens"] == 2  # prompt word count
+            assert r["ttft_ms"] is not None
+            assert r["itl_ms"] == []  # single delta -> no gaps
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_ignores_non_content_chunks(self):
+        """Role-only deltas and keep-alive comments must not count as tokens."""
+        chunks = [
+            b': keep-alive\n\n',
+            b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"real"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        runner, port = await self._start_sse_server(chunks)
+        try:
+            engine = BenchmarkEngine(timeout=10.0)
+            async with aiohttp.ClientSession() as session:
+                r = await engine._single_request(
+                    session,
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    "test-model",
+                    "hi",
+                    0,
+                )
+            assert r["success"] is True
+            assert r["tokens_generated"] == 1
+            assert r["itl_ms"] == []
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_empty_stream_marked_failed(self):
+        """A 200 response with no content is a failed measurement, not a success."""
+        runner, port = await self._start_sse_server([b"data: [DONE]\n\n"])
+        try:
+            engine = BenchmarkEngine(timeout=10.0)
+            async with aiohttp.ClientSession() as session:
+                r = await engine._single_request(
+                    session,
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    "test-model",
+                    "hi",
+                    0,
+                )
+            assert r["success"] is False
+            assert r["error"] == "No content received in stream"
+            assert r["ttft_ms"] is None
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_http_error_captured(self):
+        """Non-200 responses are recorded with status + body."""
+        async def handler(request: web.Request) -> web.Response:
+            return web.json_response({"error": "model not found"}, status=404)
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        site = web.TCPSite(runner, "127.0.0.1", port)
+        await site.start()
+        try:
+            engine = BenchmarkEngine(timeout=10.0)
+            async with aiohttp.ClientSession() as session:
+                r = await engine._single_request(
+                    session,
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    "test-model",
+                    "hi",
+                    0,
+                )
+            assert r["success"] is False
+            assert r["error"] is not None and r["error"].startswith("HTTP 404")
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_json_fallback(self):
+        """Servers that ignore stream=true and return JSON are still measured."""
+        async def handler(request: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "hello there friend"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        site = web.TCPSite(runner, "127.0.0.1", port)
+        await site.start()
+        try:
+            engine = BenchmarkEngine(timeout=10.0)
+            async with aiohttp.ClientSession() as session:
+                r = await engine._single_request(
+                    session,
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    "test-model",
+                    "hi",
+                    0,
+                )
+            assert r["success"] is True
+            assert r["tokens_generated"] == 3
+            assert r["input_tokens"] == 5
+            assert r["ttft_ms"] is not None
+        finally:
+            await runner.cleanup()

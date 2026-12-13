@@ -36,6 +36,10 @@ MANIFEST
 pip-log.txt
 pip-delete-this-directory.txt
 
+# SQLite databases created by tests / local runs
+benchmark.db
+*.db-journal
+
 # Unit test / coverage reports
 htmlcov/
 .tox/

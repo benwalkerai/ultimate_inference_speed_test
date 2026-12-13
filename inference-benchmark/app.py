@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import re
 import time
-from html import escape
 from urllib.parse import urlparse
 
 from flask import Flask, Response, current_app, jsonify, render_template, request
@@ -126,11 +125,15 @@ def _valid_model(value: str) -> bool:
 
 
 def sanitize_prompt(value: str | None, max_len: int = 4000) -> str | None:
-    """Strip dangerous HTML/JS and cap length for user-supplied prompts."""
+    """Strip dangerous tags and cap length for user-supplied prompts.
+
+    Content is sent verbatim to the benchmarked endpoint and rendered with
+    Jinja autoescaping, so it must NOT be HTML-escaped here (escaping would
+    corrupt the prompt and skew benchmark results).
+    """
     if value is None:
         return None
     text = _UNSAFE_TAGS.sub("", str(value))
-    text = escape(text, quote=True)
     if len(text) > max_len:
         text = text[:max_len]
     return text
@@ -249,7 +252,7 @@ def run_benchmark() -> tuple[Response, int]:
                 input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
                 output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
                 success=result.success[i] if i < len(result.success) else False,
-                error_message=result.errors[i] if i < len(result.errors) else None,
+                error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
             )
             db.session.add(row)
         db.session.commit()

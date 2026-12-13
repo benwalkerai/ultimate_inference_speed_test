@@ -23,6 +23,7 @@ Examples:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import sys
@@ -63,7 +64,11 @@ def _ensure_endpoint(
     url: str | None,
     model: str | None,
 ) -> Endpoint | None:
-    """Resolve an endpoint by name, or create a transient one from url/model.
+    """Resolve an endpoint by name, or reuse/create one for an ad-hoc url/model.
+
+    Ad-hoc endpoints get a stable name derived from a hash of the URL so
+    repeat runs against the same URL reuse the same row instead of colliding
+    on the unique name constraint.
 
     Returns the Endpoint row, or None if it cannot be resolved.
     """
@@ -74,9 +79,16 @@ def _ensure_endpoint(
         click.echo(f"Endpoint '{name}' not found in database.", err=True)
         return None
     if url and model:
-        endpoint = Endpoint(name=url, url=url, model_name=model, is_active=True)
-        db.session.add(endpoint)
-        db.session.commit()
+        adhoc_name = f"adhoc-{hashlib.sha1(url.encode('utf-8')).hexdigest()[:10]}"
+        endpoint = Endpoint.query.filter_by(name=adhoc_name).first()
+        if endpoint is None:
+            endpoint = Endpoint(name=adhoc_name, url=url, model_name=model, is_active=True)
+            db.session.add(endpoint)
+            db.session.commit()
+        elif endpoint.url != url or endpoint.model_name != model:
+            endpoint.url = url
+            endpoint.model_name = model
+            db.session.commit()
         return endpoint
     click.echo("Either --endpoint or both --url and --model are required.", err=True)
     return None
@@ -99,7 +111,7 @@ def _persist_result(endpoint: Endpoint, result) -> None:
                 result.output_tokens[i] if i < len(result.output_tokens) else None
             ),
             success=result.success[i] if i < len(result.success) else False,
-            error_message=result.errors[i] if i < len(result.errors) else None,
+            error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
         )
         db.session.add(row)
     db.session.commit()
@@ -220,7 +232,7 @@ def list_results(ctx: click.Context, endpoint: str | None, limit: int) -> None:
     click.echo("-" * 95)
     for r in results:
         click.echo(
-            f"{r.id:<6} {(r.endpoint_name or ''):<24} {(r.endpoint.model_name if r.endpoint else ''):<18} "
+            f"{r.id:<6} {(r.endpoint.name if r.endpoint else ''):<24} {(r.endpoint.model_name if r.endpoint else ''):<18} "
             f"{r.ttft_ms!s:<10} {r.latency_ms!s:<12} {r.tokens_generated!s:<8} "
             f"{'Yes' if r.success else 'No':<8} {r.created_at.isoformat() if r.created_at else ''}"
         )

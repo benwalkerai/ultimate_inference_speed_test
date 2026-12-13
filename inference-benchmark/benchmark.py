@@ -1,13 +1,22 @@
 """Benchmark engine for LLM inference speed testing.
 
-Provides async HTTP benchmarking with TTFT, latency percentiles, and
-tokens-per-second metrics. Designed to be used both programmatically
-and via the Flask API routes.
+Provides async HTTP benchmarking against OpenAI-compatible chat-completions
+endpoints. Measures time-to-first-token (TTFT), inter-token latency (ITL),
+end-to-end latency, and tokens-per-second with percentile aggregation.
+
+Streaming responses are parsed as Server-Sent Events: TTFT is the first
+non-empty content delta (not the first network chunk), and token counts
+prefer the server-reported ``usage`` object (requested via
+``stream_options.include_usage``) with a whitespace-split fallback.
+
+Retries are OFF by default (``max_retries=0``): benchmark runs should report
+the endpoint's raw failure rate, not retry through transient errors.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,14 +38,17 @@ class BenchmarkResult:
 
     ttft_ms: list[float] = field(default_factory=list)
     latency_ms: list[float] = field(default_factory=list)
+    itl_ms: list[float] = field(default_factory=list)
     tokens_generated: list[int] = field(default_factory=list)
     input_tokens: list[int] = field(default_factory=list)
     output_tokens: list[int] = field(default_factory=list)
     success: list[bool] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    per_request_errors: list[str | None] = field(default_factory=list)
 
     def summary(self) -> dict[str, Any]:
         """Aggregate all measurements into summary statistics."""
+
         def pct(values: list[float], q: float) -> float | None:
             if not values:
                 return None
@@ -47,6 +59,7 @@ class BenchmarkResult:
 
         ttft = [t for t in self.ttft_ms if t is not None]
         latency = [lat for lat in self.latency_ms if lat is not None]
+        itl = [v for v in self.itl_ms if v is not None]
         tps_values = [
             (tokens / (lat / 1000.0))
             for tokens, lat in zip(self.tokens_generated, self.latency_ms, strict=False)
@@ -62,6 +75,9 @@ class BenchmarkResult:
                 "mean": float(np.mean(values)),
             }
 
+        def timed_stats(values: list[float]) -> dict[str, float | None]:
+            return {**stats(values), "p50": pct(values, 50), "p95": pct(values, 95), "p99": pct(values, 99)}
+
         return {
             "endpoint_name": self.endpoint_name,
             "endpoint_url": self.endpoint_url,
@@ -71,9 +87,10 @@ class BenchmarkResult:
             "successful_requests": len(successes),
             "failed_requests": fail_count,
             "success_rate": len(successes) / self.num_requests if self.num_requests else 0.0,
-            "ttft_ms": {**stats(ttft), "p50": pct(ttft, 50), "p95": pct(ttft, 95), "p99": pct(ttft, 99)},
-            "latency_ms": {**stats(latency), "p50": pct(latency, 50), "p95": pct(latency, 95), "p99": pct(latency, 99)},
-            "tokens_per_second": stats(tps_values),
+            "ttft_ms": timed_stats(ttft),
+            "latency_ms": timed_stats(latency),
+            "inter_token_latency_ms": timed_stats(itl),
+            "tokens_per_second": timed_stats(tps_values),
             "total_tokens_generated": sum(t for t in self.tokens_generated if t),
             "total_input_tokens": sum(t for t in self.input_tokens if t),
             "total_output_tokens": sum(t for t in self.output_tokens if t),
@@ -84,9 +101,19 @@ class BenchmarkResult:
 class BenchmarkEngine:
     """Runs concurrent inference benchmarks against LLM endpoints."""
 
-    def __init__(self, timeout: float = 120.0, max_retries: int = 3) -> None:
+    def __init__(self, timeout: float = 120.0, max_retries: int = 0) -> None:
         self.timeout = timeout
         self.max_retries = max_retries
+
+    @staticmethod
+    def _build_payload(model: str, prompt: str) -> dict[str, Any]:
+        """Build an OpenAI-compatible streaming chat-completions request body."""
+        return {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
 
     async def _single_request(
         self,
@@ -96,52 +123,105 @@ class BenchmarkEngine:
         prompt: str,
         request_id: int,
     ) -> dict[str, Any]:
-        """Send a single inference request and measure TTFT + latency."""
+        """Send a single streaming chat request and measure TTFT, ITL, latency."""
         start_time = time.perf_counter()
         ttft: float | None = None
-        tokens_generated = 0
-        input_tokens = 0
-        output_tokens = 0
-        success = False
+        last_token_time: float | None = None
+        itl: list[float] = []
+        content_parts: list[str] = []
+        usage: dict[str, Any] | None = None
         error: str | None = None
 
-        payload = {
-            "model": model,
-            "prompt": prompt,
-            "stream": True,
-        }
+        def process_line(raw: bytes) -> None:
+            """Parse one SSE line; update TTFT/ITL/content/usage state."""
+            nonlocal ttft, last_token_time, usage
+            line = raw.strip()
+            if not line.startswith(b"data:"):
+                return  # comments, event/id/retry fields, blank lines
+            data = line[len(b"data:"):].strip()
+            if not data or data == b"[DONE]":
+                return
+            try:
+                obj = json.loads(data)
+            except json.JSONDecodeError:
+                return
+            chunk_usage = obj.get("usage")
+            if isinstance(chunk_usage, dict) and chunk_usage:
+                usage = chunk_usage
+            for choice in obj.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") or choice.get("message") or {}
+                content = delta.get("content")
+                if not content:
+                    continue
+                now = time.perf_counter()
+                if ttft is None:
+                    ttft = (now - start_time) * 1000.0
+                elif last_token_time is not None:
+                    itl.append((now - last_token_time) * 1000.0)
+                last_token_time = now
+                content_parts.append(content)
 
         try:
-            async with session.post(url, json=payload) as resp:
+            async with session.post(url, json=self._build_payload(model, prompt)) as resp:
                 if resp.status != 200:
                     error = f"HTTP {resp.status}: {await resp.text()}"
-                    return {
-                        "request_id": request_id,
-                        "success": False,
-                        "error": error,
-                        "ttft_ms": None,
-                        "latency_ms": None,
-                        "tokens_generated": 0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                    }
-
-                first_byte = True
-                async for chunk in resp.content:
-                    if not chunk:
-                        continue
-                    now = time.perf_counter()
-                    if first_byte:
-                        ttft = (now - start_time) * 1000.0
-                        first_byte = False
-                    tokens_generated += len(chunk.decode("utf-8", errors="replace").split())
-
+                else:
+                    content_type = resp.headers.get("Content-Type", "").lower()
+                    if "json" in content_type:
+                        # Server ignored stream=true and returned a JSON body.
+                        try:
+                            body = json.loads(await resp.text())
+                        except (json.JSONDecodeError, ValueError):
+                            body = None
+                        if isinstance(body, dict):
+                            body_usage = body.get("usage")
+                            if isinstance(body_usage, dict):
+                                usage = body_usage
+                            choices = body.get("choices") or []
+                            if choices and isinstance(choices[0], dict):
+                                message = choices[0].get("message") or {}
+                                content = message.get("content")
+                                if content:
+                                    ttft = (time.perf_counter() - start_time) * 1000.0
+                                    content_parts.append(content)
+                    else:
+                        buffer = b""
+                        async for chunk in resp.content:
+                            if not chunk:
+                                continue
+                            buffer += chunk
+                            while b"\n" in buffer:
+                                line, buffer = buffer.split(b"\n", 1)
+                                process_line(line)
+                        if buffer.strip():
+                            process_line(buffer)
         except asyncio.TimeoutError:
             error = "Request timed out"
         except aiohttp.ClientError as exc:
             error = f"Client error: {exc}"
         except Exception as exc:  # noqa: BLE001
             error = f"Unexpected error: {exc}"
+
+        if error is None and ttft is None:
+            error = "No content received in stream"
+
+        # Token accounting: prefer server-reported usage, fall back to estimates.
+        tokens_generated = 0
+        input_tokens = 0
+        output_tokens = 0
+        if isinstance(usage, dict):
+            if usage.get("completion_tokens"):
+                tokens_generated = int(usage["completion_tokens"])
+            if usage.get("prompt_tokens"):
+                input_tokens = int(usage["prompt_tokens"])
+        if not tokens_generated:
+            text = "".join(content_parts)
+            tokens_generated = len(text.split()) if text else 0
+        output_tokens = tokens_generated
+        if not input_tokens:
+            input_tokens = len(prompt.split())
 
         latency_ms = (time.perf_counter() - start_time) * 1000.0
         success = error is None
@@ -152,6 +232,7 @@ class BenchmarkEngine:
             "error": error,
             "ttft_ms": ttft,
             "latency_ms": latency_ms,
+            "itl_ms": itl,
             "tokens_generated": tokens_generated,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -170,7 +251,8 @@ class BenchmarkEngine:
 
         Args:
             endpoint_name: Name of the endpoint being benchmarked.
-            endpoint_url: URL of the LLM endpoint.
+            endpoint_url: URL of the LLM endpoint (OpenAI-compatible
+                ``/v1/chat/completions``).
             model_name: Name of the model to use.
             prompt: The prompt to send for inference.
             num_requests: Number of requests to make.
@@ -192,11 +274,15 @@ class BenchmarkEngine:
 
         async def bounded_request(session: aiohttp.ClientSession, idx: int) -> dict[str, Any]:
             async with semaphore:
-                for attempt in range(self.max_retries):
+                attempts = max(1, self.max_retries)
+                r: dict[str, Any] | None = None
+                for attempt in range(attempts):
                     r = await self._single_request(session, endpoint_url, model_name, prompt, idx)
                     if r["success"]:
                         break
-                    await asyncio.sleep(0.5 * (attempt + 1))
+                    if attempt < attempts - 1:
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                assert r is not None
                 return r
 
         timeout = aiohttp.ClientTimeout(total=self.timeout)
@@ -207,12 +293,16 @@ class BenchmarkEngine:
         for r in responses:
             result.ttft_ms.append(r["ttft_ms"])
             result.latency_ms.append(r["latency_ms"])
+            result.itl_ms.extend(r["itl_ms"])
             result.tokens_generated.append(r["tokens_generated"])
             result.input_tokens.append(r["input_tokens"])
             result.output_tokens.append(r["output_tokens"])
             result.success.append(r["success"])
             if r["error"]:
                 result.errors.append(f"req-{r['request_id']}: {r['error']}")
+                result.per_request_errors.append(r["error"])
+            else:
+                result.per_request_errors.append(None)
 
         return result
 

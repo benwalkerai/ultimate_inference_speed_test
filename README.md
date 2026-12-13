@@ -9,7 +9,7 @@ Benchmark and compare LLM inference endpoints. Measure time-to-first-token (TTFT
 - **REST API** — create endpoints, run benchmarks, list/fetch results, and get aggregate summaries.
 - **CLI** — `run`, `list-results`, and `export` commands for scripting and CI.
 - **Persistence** — SQLite (or any SQLAlchemy-backed DB) stores endpoints and per-request results.
-- **Tests + CI** — 48 tests (unit + integration) run on every push via GitHub Actions.
+- **Tests + CI** — 52 tests (unit + integration, incl. SSE-parsing tests against a real local server) run on every push via GitHub Actions.
 
 ## Install
 
@@ -171,19 +171,22 @@ Response: `{ "results": [ { id, endpoint_name, ttft_ms, latency_ms, tokens_gener
 
 ## Methodology
 
-For each request the benchmark measures:
+Requests are sent as OpenAI-compatible **chat completions** (`messages` payload, `stream: true`, `stream_options.include_usage`) and responses are parsed as Server-Sent Events. For each request the benchmark measures:
 
-- **TTFT (ms)** — time from sending the request to receiving the first token.
+- **TTFT (ms)** — time from sending the request to the first non-empty content delta (not the first network chunk; role-only deltas and keep-alive comments are ignored).
+- **Inter-token latency (ms)** — gap between consecutive content deltas.
 - **Latency (ms)** — total wall-clock time for the request to complete.
 - **Tokens per second** — `tokens_generated / (latency_ms / 1000)`.
 
-Requests are sent concurrently up to the configured concurrency limit. Failed requests are recorded with `success=false` and an `error_message`; they are excluded from per-metric averages but counted in the success rate.
+Token counts prefer the server-reported `usage` object (`prompt_tokens` / `completion_tokens`); when a server omits it, output tokens fall back to a whitespace-split estimate of the streamed content. A 200 response with no content is recorded as a failure ("No content received in stream"). Servers that ignore `stream: true` and return a plain JSON body are also handled.
+
+Requests are sent concurrently up to the configured concurrency limit. **Retries are off by default** so runs report the endpoint's raw failure rate; pass retries explicitly if you want them. Failed requests are recorded with `success=false` and an `error_message`; they are excluded from per-metric averages but counted in the success rate.
 
 Percentiles (P50/P95/P99) use NumPy linear interpolation. Requests with missing TTFT/latency are excluded from those metrics.
 
 ## Development
 
-Run the test suite (48 tests, all must pass):
+Run the test suite (52 tests, all must pass):
 
 ```bash
 uv run pytest
@@ -220,9 +223,9 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with
 
 | File | Tests | Description |
 |------|-------|-------------|
-| `tests/test_benchmark.py` | 14 | Unit tests for TTFT, percentiles, aggregation, error handling |
+| `tests/test_benchmark.py` | 20 | Unit tests for TTFT, percentiles, aggregation, error handling + SSE-parsing integration tests against a local aiohttp server |
 | `tests/test_api.py` | 23 | Integration tests for API endpoints via Flask test client |
-| `tests/test_database.py` | 11 | Tests for database models, factory, and ORM relationships |
+| `tests/test_database.py` | 9 | Tests for database models, factory, and ORM relationships |
 
 Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 
