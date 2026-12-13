@@ -6,6 +6,7 @@ Benchmark and compare LLM inference endpoints. Measure time-to-first-token (TTFT
 
 - **Benchmark runner** — concurrent requests against any OpenAI-compatible `/v1/chat/completions` endpoint, with TTFT, inter-token latency, and tokens/sec per request.
 - **Workload profiles** — built-in work types (chat, prose, code, reasoning, summarization, structured JSON) with distinct input/output profiles; add your own via API or CLI.
+- **Conformance suites** — deterministic validation of what models actually *produce*: JSON-schema conformance, tool selection + argument validity, negative tool-call tests, format constraints. Scores per run and per request.
 - **Hardware-oriented metrics** — decode tok/s (generation speed), prefill tok/s (prompt-processing speed), aggregate throughput under concurrency, all with p50/p95/p99.
 - **Run history** — every benchmark is a stored `BenchmarkRun` grouping its per-request results; compare the latest run per endpoint × workload.
 - **Web UI** — configure endpoints, pick a workload, run benchmarks, and explore runs, comparisons, and charts.
@@ -166,7 +167,8 @@ Base path: `/api`
 | `POST` | `/api/endpoints` | Create an endpoint (`name`, `url`, `model_name`) |
 | `GET` | `/api/workloads` | List workload profiles (built-in + custom) |
 | `POST` | `/api/workloads` | Create a custom workload (`name`, `prompt`, `category`) |
-| `POST` | `/api/run-benchmark` | Run a benchmark (`endpoint_name`/`endpoints`, `workload`/`prompt`, `num_requests`, `concurrency`, `temperature`, `max_tokens`) |
+| `GET` | `/api/conformance/suites` | List built-in conformance suites |
+| `POST` | `/api/run-benchmark` | Run a benchmark (`endpoint_name`/`endpoints`, `workload`/`prompt`/`suite`, `num_requests`, `concurrency`, `temperature`, `max_tokens`) |
 | `GET` | `/api/runs` | List runs (`?endpoint_name=`, `?workload=`, `?limit=`) |
 | `GET` | `/api/runs/<id>` | One run + its per-request results |
 | `GET` | `/api/results` | List per-request results (`?endpoint_name=`, `?limit=`, paginated) |
@@ -239,6 +241,44 @@ curl -X POST http://localhost:5000/api/workloads \
   -H "Content-Type: application/json" \
   -d '{"name":"my-task","prompt":"...","category":"custom","description":"my workload"}'
 ```
+
+## Conformance
+
+Performance numbers tell you how *fast* an endpoint is. Conformance tells you
+whether it is *usable* — the checks real AI engineers care about before
+deploying a model behind an agent or a structured API:
+
+| Suite | What it tests | Checks |
+|-------|---------------|--------|
+| `structured-output` | Returns valid JSON matching an exact schema | `valid_json`, `schema_match`, `not_truncated` |
+| `tool-calling` | Picks the right tool and emits schema-valid arguments (streamed tool-call deltas are reassembled) | `correct_tool`, `valid_arguments` |
+| `no-tool-call` | Negative test: does NOT call tools when none are needed (over-calling wastes tokens and breaks agent loops) | `no_tool_call`, `has_content`, `word_count` |
+| `format-constraints` | Follows strict formatting instructions (exact bullet count, length bounds) | `three_bullets`, `bounded_length` |
+
+Run a suite instead of (or alongside) a workload — the suite brings its own
+prompt, tools, and checks:
+
+```bash
+curl -X POST http://localhost:5000/api/run-benchmark \
+  -H "Content-Type: application/json" \
+  -d '{"endpoint_name": "my-endpoint", "suite": "tool-calling", "num_requests": 10, "concurrency": 4}'
+```
+
+```bash
+uv run python cli.py suites                          # list suites
+uv run python cli.py run --endpoint my-llm --suite structured-output
+```
+
+Each run stores a conformance score (fraction of requests passing *all* checks)
+plus a per-check breakdown showing *where* models fail — e.g. "valid JSON 10/10
+but schema match 6/10" means the model produces JSON but ignores field
+constraints. Per-request rows carry their own pass/fail with the failing check
+details, and the run list / run detail / comparison views show the scores.
+Weekly reports include a **best conformance** leader.
+
+Available check kinds for custom validation: `json_valid`, `json_schema`,
+`tool_called`, `tool_args_valid`, `no_tool_call`, `regex`, `contains`,
+`not_contains`, `word_count`, `bullet_count`, `not_truncated`.
 
 ## Reports
 
@@ -329,6 +369,7 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with
 | `tests/test_database.py` | 9 | Tests for database models, factory, and ORM relationships |
 | `tests/test_workloads_runs.py` | 20 | Workload CRUD/seeding, run lifecycle, runs API, derived hardware metrics |
 | `tests/test_report.py` | 12 | Report aggregation, leaders, judge, HTML rendering, full pipeline against a local server |
+| `tests/test_conformance.py` | 25 | Check validators, suite application, suite runs end-to-end against a local server |
 
 Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 

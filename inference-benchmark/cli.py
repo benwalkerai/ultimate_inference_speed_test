@@ -94,25 +94,49 @@ def _ensure_endpoint(
     return None
 
 
-def _persist_result(endpoint: Endpoint, result, workload_name: str | None = None) -> None:
+def _persist_result(
+    endpoint: Endpoint,
+    result,
+    workload_name: str | None = None,
+    conformance_out: dict | None = None,
+    suite_name: str | None = None,
+) -> None:
     """Persist a BenchmarkResult as a BenchmarkRun with its per-request rows."""
+    import json
     from datetime import datetime, timezone
 
     from models import BenchmarkRun, Workload
 
     workload = Workload.query.filter_by(name=workload_name).first() if workload_name else None
+    summary = result.summary()
+    if suite_name:
+        summary["suite"] = suite_name
+        if conformance_out:
+            summary["conformance"] = {
+                "suite": suite_name,
+                "score": conformance_out["score"],
+                "passed": conformance_out["passed"],
+                "failed": conformance_out["failed"],
+                "total": conformance_out["total"],
+                "by_check": conformance_out["by_check"],
+            }
     run = BenchmarkRun(
         endpoint_id=endpoint.id,
         workload_id=workload.id if workload else None,
         num_requests=result.num_requests,
         concurrency=result.concurrency,
-        summary=result.summary(),
+        summary=summary,
         finished_at=datetime.now(timezone.utc),
     )
     db.session.add(run)
     db.session.commit()
 
     for i in range(result.num_requests):
+        conf_passed = None
+        conf_detail = None
+        if conformance_out and i < len(conformance_out["per_request"]):
+            conf_passed = conformance_out["per_request"][i]
+            conf_detail = json.dumps(conformance_out["per_request_detail"][i])
         row = Result(
             endpoint_id=endpoint.id,
             run_id=run.id,
@@ -129,6 +153,8 @@ def _persist_result(endpoint: Endpoint, result, workload_name: str | None = None
             ),
             success=result.success[i] if i < len(result.success) else False,
             error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
+            conformance_passed=conf_passed,
+            conformance_detail=conf_detail,
         )
         db.session.add(row)
     db.session.commit()
@@ -175,6 +201,12 @@ def cli(ctx: click.Context, config: str | None) -> None:
 @click.option("--model", default=None, help="Model name (ad-hoc benchmark).")
 @click.option("--workload", default=None, help="Workload profile name (provides the prompt).")
 @click.option(
+    "--suite",
+    default=None,
+    help="Built-in conformance suite (structured-output, tool-calling, "
+    "no-tool-call, format-constraints). Runs with deterministic validation.",
+)
+@click.option(
     "--prompt",
     default=None,
     help="Prompt to send for inference (overrides --workload).",
@@ -190,6 +222,7 @@ def run(
     url: str | None,
     model: str | None,
     workload: str | None,
+    suite: str | None,
     prompt: str | None,
     num_requests: int,
     concurrency: int,
@@ -202,6 +235,7 @@ def run(
     url = url or cfg.get("url")
     model = model or cfg.get("model")
     workload = workload or cfg.get("workload")
+    suite = suite or cfg.get("suite")
     num_requests = num_requests or cfg.get("num_requests", num_requests)
     concurrency = concurrency or cfg.get("concurrency", concurrency)
 
@@ -210,9 +244,21 @@ def run(
     if target is None:
         sys.exit(1)
 
+    # A conformance suite carries its own prompt, tools, and checks.
+    suite_spec = None
+    if suite:
+        from conformance import get_suite
+
+        suite_spec = get_suite(suite)
+        if suite_spec is None:
+            click.echo(f"Unknown suite '{suite}'. Run 'cli.py suites' to list them.", err=True)
+            sys.exit(1)
+
     # Resolve the prompt: explicit --prompt wins, then workload, then default.
     if prompt is None:
         prompt = cfg.get("prompt")
+    if prompt is None and suite_spec:
+        prompt = suite_spec["prompt"]
     if prompt is None and workload:
         from models import Workload
 
@@ -227,7 +273,7 @@ def run(
     click.echo(
         f"Running benchmark against '{target.name}' ({target.url}) "
         f"model={target.model_name} requests={num_requests} concurrency={concurrency} "
-        f"workload={workload or 'custom'} ..."
+        f"workload={workload or 'custom'} suite={suite or '-'} ..."
     )
 
     engine = BenchmarkEngine()
@@ -240,13 +286,52 @@ def run(
         concurrency=concurrency,
         temperature=temperature,
         max_tokens=max_tokens,
+        tools=suite_spec.get("tools") if suite_spec else None,
+        tool_choice=suite_spec.get("tool_choice") if suite_spec else None,
     )
 
-    _persist_result(target, result, workload_name=workload)
+    conformance_out = None
+    if suite_spec:
+        from conformance import apply_checks
+
+        details = list(result.request_details)
+        for i, err in enumerate(result.per_request_errors):
+            if i < len(details):
+                details[i] = dict(details[i], error=err)
+        conformance_out = apply_checks(suite_spec["checks"], details)
+
+    _persist_result(
+        target,
+        result,
+        workload_name=workload,
+        conformance_out=conformance_out,
+        suite_name=suite,
+    )
     summary = result.summary()
     summary["workload"] = workload
     click.echo("\nBenchmark complete.")
     click.echo(_format_summary(summary))
+    if conformance_out:
+        pct = conformance_out["score"] * 100
+        click.echo(
+            f"\nConformance ({suite}): {conformance_out['passed']}/{conformance_out['total']} "
+            f"passed ({pct:.0f}%)"
+        )
+        for check_name, counts in conformance_out["by_check"].items():
+            click.echo(f"  {check_name}: {counts['passed']}/{counts['total']}")
+
+
+@cli.command()
+def suites() -> None:
+    """List built-in conformance suites."""
+    from conformance import CONFORMANCE_SUITES
+
+    click.echo(f"{'Name':<20} {'Checks':<45} Description")
+    click.echo("-" * 110)
+    for s in CONFORMANCE_SUITES:
+        checks = ", ".join(c["name"] for c in s["checks"])
+        click.echo(f"{s['name']:<20} {checks:<45} {s['label']}")
+        click.echo(f"{'':<20} {s['description']}")
 
 
 @cli.command()

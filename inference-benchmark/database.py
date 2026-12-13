@@ -10,7 +10,7 @@ db = SQLAlchemy()  # type: ignore
 
 
 def _ensure_result_run_id() -> None:
-    """Add the results.run_id column to databases created before runs existed.
+    """Add columns missing from databases created before runs/conformance existed.
 
     db.create_all() only creates missing tables, never alters existing ones,
     so older SQLite files need a manual ALTER. Idempotent.
@@ -22,6 +22,10 @@ def _ensure_result_run_id() -> None:
     if "run_id" not in columns:
         db.session.execute(text("ALTER TABLE results ADD COLUMN run_id INTEGER"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_results_run_id ON results (run_id)"))
+        db.session.commit()
+    if "conformance_passed" not in columns:
+        db.session.execute(text("ALTER TABLE results ADD COLUMN conformance_passed BOOLEAN"))
+        db.session.execute(text("ALTER TABLE results ADD COLUMN conformance_detail TEXT"))
         db.session.commit()
 
 

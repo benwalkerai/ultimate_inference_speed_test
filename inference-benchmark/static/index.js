@@ -62,6 +62,38 @@ function updateWorkloadInfo() {
     }
 }
 
+// ---------------------------------------------------------------- suites
+
+let suites = [];
+
+async function loadSuites() {
+    const res = await fetch("/api/conformance/suites");
+    const data = await res.json();
+    suites = data.suites || [];
+
+    const select = $("suiteSelect");
+    // Keep the "None" option; append suite options.
+    for (const s of suites) {
+        const opt = document.createElement("option");
+        opt.value = s.name;
+        opt.textContent = `${s.name}${s.uses_tools ? " (tools)" : ""}`;
+        select.appendChild(opt);
+    }
+    select.onchange = updateSuiteInfo;
+    updateSuiteInfo();
+}
+
+function updateSuiteInfo() {
+    const name = $("suiteSelect").value;
+    const s = suites.find((x) => x.name === name);
+    const desc = $("suiteDesc");
+    if (s) {
+        desc.textContent = `${s.description} Checks: ${s.checks.join(", ")}.`;
+    } else {
+        desc.textContent = "";
+    }
+}
+
 // ---------------------------------------------------------------- endpoints
 
 async function refreshEndpoints() {
@@ -120,13 +152,20 @@ function showStatus(message, type = "info") {
 
 async function runBenchmark() {
     const workloadName = $("workloadSelect").value;
+    const suiteName = $("suiteSelect").value;
     const payload = {
         num_requests: parseInt($("numRequests").value, 10) || 10,
         concurrency: parseInt($("concurrency").value, 10) || 5,
         endpoints: [...document.querySelectorAll(".ep-check:checked")].map((c) => ({ name: c.value })),
     };
-    if (workloadName !== "__custom__") payload.workload = workloadName;
-    else payload.prompt = $("promptBox").value;
+    if (suiteName) {
+        // A suite carries its own prompt (and tools); workload/prompt are ignored.
+        payload.suite = suiteName;
+    } else if (workloadName !== "__custom__") {
+        payload.workload = workloadName;
+    } else {
+        payload.prompt = $("promptBox").value;
+    }
 
     const temp = $("temperature").value;
     const maxTok = $("maxTokens").value;
@@ -174,11 +213,24 @@ function renderSummaries(summaries, runIds) {
             return;
         }
         const successPct = ((s.success_rate || 0) * 100).toFixed(1);
+        const conf = s.conformance;
+        const confBadge = conf
+            ? `<span class="badge ${conf.score >= 0.99 ? "good" : conf.score >= 0.5 ? "" : "danger"}">conformance ${conf.score >= 0 ? (conf.score * 100).toFixed(0) : "—"}%</span>`
+            : "";
+        const confRow = conf
+            ? `<div class="stat-grid" style="margin-top:8px">
+                ${Object.entries(conf.by_check || {}).map(
+                    ([name, c]) =>
+                        stat(`✓ ${esc(name)}`, `${c.passed}/${c.total}`, c.passed === c.total ? "good" : "bad")
+                ).join("")}
+              </div>`
+            : "";
         container.innerHTML += `
         <div class="card result-card">
             <div class="section-header">
                 <h3>${esc(s.endpoint_name)} <span class="badge">${esc(s.model_name)}</span>
-                    ${s.workload ? `<span class="badge">${esc(s.workload)}</span>` : ""}</h3>
+                    ${s.workload ? `<span class="badge">${esc(s.workload)}</span>` : ""}
+                    ${confBadge}</h3>
             </div>
             <div class="stat-grid">
                 ${stat("Success", `${successPct}%`, successPct >= 99 ? "good" : "")}
@@ -192,6 +244,7 @@ function renderSummaries(summaries, runIds) {
                 ${stat("Output tokens", s.total_output_tokens ?? "—")}
                 ${stat("Requests", `${s.successful_requests}/${s.num_requests}`)}
             </div>
+            ${confRow}
             <p class="muted small" style="margin-top:12px">
                 Wall time ${fmt(s.wall_time_s, 1, " s")} · concurrency ${s.concurrency}
                 ${runId ? ` · <a href="/results#/run/${runId}" style="color:var(--accent)">full run details →</a>` : ""}
@@ -202,6 +255,7 @@ function renderSummaries(summaries, runIds) {
 
 document.addEventListener("DOMContentLoaded", () => {
     loadWorkloads();
+    loadSuites();
     refreshEndpoints();
     if (window.Chart) {
         Chart.defaults.font.family = "'Inter', 'Segoe UI', Arial, sans-serif";

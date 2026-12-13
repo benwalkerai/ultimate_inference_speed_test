@@ -67,9 +67,14 @@ def collect_stats(window_days: int = 7) -> dict[str, Any]:
             entry["failed_runs"] += 1
             continue
 
-        workload_name = run.workload.name if run.workload else (summary.get("workload") or "custom")
+        workload_name = (
+            run.workload.name
+            if run.workload
+            else (summary.get("workload") or summary.get("suite") or "custom")
+        )
         # Runs are newest-first, so the first entry per workload is the latest.
         if workload_name not in entry["workloads"]:
+            conformance = summary.get("conformance")
             entry["workloads"][workload_name] = {
                 "category": run.workload.category if run.workload else None,
                 "success_rate": summary.get("success_rate"),
@@ -79,6 +84,8 @@ def collect_stats(window_days: int = 7) -> dict[str, Any]:
                 "aggregate_tps": summary.get("aggregate_output_tps"),
                 "requests": summary.get("num_requests"),
                 "run_id": run.id,
+                "conformance": conformance,
+                "conf_score": (conformance or {}).get("score"),
             }
 
     return {
@@ -123,6 +130,13 @@ def compute_leaders(stats: dict[str, Any]) -> dict[str, Any]:
         else None
     )
     leaders["highest_throughput"] = pick(pairs, "aggregate_tps")
+
+    conf_pairs = [p for p in pairs if p.get("conf_score") is not None]
+    leaders["best_conformance"] = (
+        max(conf_pairs, key=lambda p: (p["conf_score"], p.get("success_rate") or 0), default=None)
+        if conf_pairs
+        else None
+    )
 
     return leaders
 
@@ -257,15 +271,17 @@ def _fmt(value: Any, suffix: str = "", digits: int = 1) -> str:
     return str(value)
 
 
-def _leader_card(label: str, pair: dict | None, value_key: str, suffix: str = "") -> str:
+def _leader_card(label: str, pair: dict | None, value_key: str, suffix: str = "", pct: bool = False) -> str:
     if not pair:
         return (
             f'<div class="leader"><div class="label">{label}</div>'
             f'<div class="value muted">no data</div></div>'
         )
+    value = pair.get(value_key)
+    value_html = f"{value * 100:.0f}%" if value is not None and pct else _fmt(value, suffix)
     return (
         f'<div class="leader"><div class="label">{label}</div>'
-        f'<div class="value">{_fmt(pair.get(value_key), suffix)}</div>'
+        f'<div class="value">{value_html}</div>'
         f'<div class="sub">{pair["endpoint"]} · {pair["workload"]}</div></div>'
     )
 
@@ -284,6 +300,7 @@ def render_report_html(
             _leader_card("Most reliable", leaders.get("most_reliable"), "success_rate", ""),
             _leader_card("Best for code", leaders.get("best_for_code"), "decode_p50", " tok/s"),
             _leader_card("Highest throughput", leaders.get("highest_throughput"), "aggregate_tps", " tok/s"),
+            _leader_card("Best conformance", leaders.get("best_conformance"), "conf_score", pct=True),
         ]
     )
 

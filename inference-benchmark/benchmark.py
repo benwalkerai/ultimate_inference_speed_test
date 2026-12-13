@@ -46,6 +46,9 @@ class BenchmarkResult:
     errors: list[str] = field(default_factory=list)
     per_request_errors: list[str | None] = field(default_factory=list)
     wall_time_s: float | None = None
+    # Per-request response details (content/tool_calls/finish_reason) for
+    # conformance validation; aligned by request index.
+    request_details: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> dict[str, Any]:
         """Aggregate all measurements into summary statistics."""
@@ -138,6 +141,8 @@ class BenchmarkEngine:
         prompt: str,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
     ) -> dict[str, Any]:
         """Build an OpenAI-compatible streaming chat-completions request body."""
         payload: dict[str, Any] = {
@@ -150,6 +155,10 @@ class BenchmarkEngine:
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
         return payload
 
     async def _single_request(
@@ -161,6 +170,8 @@ class BenchmarkEngine:
         request_id: int,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
     ) -> dict[str, Any]:
         """Send a single streaming chat request and measure TTFT, ITL, latency."""
         start_time = time.perf_counter()
@@ -168,12 +179,24 @@ class BenchmarkEngine:
         last_token_time: float | None = None
         itl: list[float] = []
         content_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        finish_reason: str | None = None
         usage: dict[str, Any] | None = None
         error: str | None = None
 
+        def mark_token() -> None:
+            """Record a generated-output token for TTFT/ITL timing."""
+            nonlocal ttft, last_token_time
+            now = time.perf_counter()
+            if ttft is None:
+                ttft = (now - start_time) * 1000.0
+            elif last_token_time is not None:
+                itl.append((now - last_token_time) * 1000.0)
+            last_token_time = now
+
         def process_line(raw: bytes) -> None:
-            """Parse one SSE line; update TTFT/ITL/content/usage state."""
-            nonlocal ttft, last_token_time, usage
+            """Parse one SSE line; update TTFT/ITL/content/tool-calls/usage state."""
+            nonlocal usage, finish_reason
             line = raw.strip()
             if not line.startswith(b"data:"):
                 return  # comments, event/id/retry fields, blank lines
@@ -190,21 +213,33 @@ class BenchmarkEngine:
             for choice in obj.get("choices") or []:
                 if not isinstance(choice, dict):
                     continue
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
                 delta = choice.get("delta") or choice.get("message") or {}
                 content = delta.get("content")
-                if not content:
-                    continue
-                now = time.perf_counter()
-                if ttft is None:
-                    ttft = (now - start_time) * 1000.0
-                elif last_token_time is not None:
-                    itl.append((now - last_token_time) * 1000.0)
-                last_token_time = now
-                content_parts.append(content)
+                if content:
+                    mark_token()
+                    content_parts.append(content)
+                for tc_delta in delta.get("tool_calls") or []:
+                    if not isinstance(tc_delta, dict):
+                        continue
+                    idx = tc_delta.get("index", 0)
+                    acc = tool_calls_acc.setdefault(
+                        idx, {"id": None, "name": None, "arguments": ""}
+                    )
+                    if tc_delta.get("id"):
+                        acc["id"] = tc_delta["id"]
+                    fn = tc_delta.get("function") or {}
+                    if fn.get("name"):
+                        acc["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        acc["arguments"] += fn["arguments"]
+                    mark_token()
 
         try:
             async with session.post(
-                url, json=self._build_payload(model, prompt, temperature, max_tokens)
+                url,
+                json=self._build_payload(model, prompt, temperature, max_tokens, tools, tool_choice),
             ) as resp:
                 if resp.status != 200:
                     error = f"HTTP {resp.status}: {await resp.text()}"
@@ -223,10 +258,21 @@ class BenchmarkEngine:
                             choices = body.get("choices") or []
                             if choices and isinstance(choices[0], dict):
                                 message = choices[0].get("message") or {}
+                                finish_reason = choices[0].get("finish_reason") or finish_reason
                                 content = message.get("content")
                                 if content:
                                     ttft = (time.perf_counter() - start_time) * 1000.0
                                     content_parts.append(content)
+                                for tc in message.get("tool_calls") or []:
+                                    if isinstance(tc, dict):
+                                        fn = tc.get("function") or {}
+                                        tool_calls_acc[len(tool_calls_acc)] = {
+                                            "id": tc.get("id"),
+                                            "name": fn.get("name"),
+                                            "arguments": fn.get("arguments") or "",
+                                        }
+                                if (content or tool_calls_acc) and ttft is None:
+                                    ttft = (time.perf_counter() - start_time) * 1000.0
                     else:
                         buffer = b""
                         async for chunk in resp.content:
@@ -245,6 +291,9 @@ class BenchmarkEngine:
         except Exception as exc:  # noqa: BLE001
             error = f"Unexpected error: {exc}"
 
+        tool_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
+        content = "".join(content_parts)
+
         if error is None and ttft is None:
             error = "No content received in stream"
 
@@ -258,7 +307,8 @@ class BenchmarkEngine:
             if usage.get("prompt_tokens"):
                 input_tokens = int(usage["prompt_tokens"])
         if not tokens_generated:
-            text = "".join(content_parts)
+            arg_text = " ".join(tc.get("arguments") or "" for tc in tool_calls)
+            text = f"{content} {arg_text}".strip()
             tokens_generated = len(text.split()) if text else 0
         output_tokens = tokens_generated
         if not input_tokens:
@@ -277,6 +327,9 @@ class BenchmarkEngine:
             "tokens_generated": tokens_generated,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "content": content[:4000],
+            "tool_calls": tool_calls,
+            "finish_reason": finish_reason,
         }
 
     async def run_single_benchmark(
@@ -289,6 +342,8 @@ class BenchmarkEngine:
         concurrency: int = 5,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
     ) -> BenchmarkResult:
         """Run a benchmark with N concurrent requests against an endpoint.
 
@@ -302,6 +357,8 @@ class BenchmarkEngine:
             concurrency: Maximum number of concurrent requests.
             temperature: Optional sampling temperature.
             max_tokens: Optional generation cap.
+            tools: Optional OpenAI-style tool definitions (function calling).
+            tool_choice: Optional tool-choice control ("auto"/"required"/named).
 
         Returns:
             BenchmarkResult containing all measurements.
@@ -323,7 +380,15 @@ class BenchmarkEngine:
                 r: dict[str, Any] | None = None
                 for attempt in range(attempts):
                     r = await self._single_request(
-                        session, endpoint_url, model_name, prompt, idx, temperature, max_tokens
+                        session,
+                        endpoint_url,
+                        model_name,
+                        prompt,
+                        idx,
+                        temperature,
+                        max_tokens,
+                        tools,
+                        tool_choice,
                     )
                     if r["success"]:
                         break
@@ -347,6 +412,13 @@ class BenchmarkEngine:
             result.input_tokens.append(r["input_tokens"])
             result.output_tokens.append(r["output_tokens"])
             result.success.append(r["success"])
+            result.request_details.append(
+                {
+                    "content": r.get("content"),
+                    "tool_calls": r.get("tool_calls"),
+                    "finish_reason": r.get("finish_reason"),
+                }
+            )
             if r["error"]:
                 result.errors.append(f"req-{r['request_id']}: {r['error']}")
                 result.per_request_errors.append(r["error"])
@@ -365,6 +437,8 @@ class BenchmarkEngine:
         concurrency: int = 5,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
     ) -> BenchmarkResult:
         """Synchronous wrapper around run_single_benchmark.
 
@@ -377,6 +451,8 @@ class BenchmarkEngine:
             concurrency: Maximum number of concurrent requests.
             temperature: Optional sampling temperature.
             max_tokens: Optional generation cap.
+            tools: Optional OpenAI-style tool definitions (function calling).
+            tool_choice: Optional tool-choice control.
 
         Returns:
             BenchmarkResult containing all measurements.
@@ -391,6 +467,8 @@ class BenchmarkEngine:
                 concurrency=concurrency,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
             )
         )
 

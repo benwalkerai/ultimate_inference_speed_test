@@ -19,6 +19,7 @@ Performance layer:
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -32,6 +33,7 @@ from flask_talisman import Talisman
 from flask_wtf.csrf import CSRFProtect
 
 from benchmark import BenchmarkEngine
+from conformance import get_suite, public_suites
 from database import create_app, db
 from models import BenchmarkRun, Endpoint, Report, Result, Workload
 from workloads import CATEGORIES
@@ -226,17 +228,28 @@ def run_benchmark() -> tuple[Response, int]:
     if not endpoints_in:
         return jsonify({"error": "endpoint_name or endpoints is required"}), 400
 
-    # Resolve the workload (if any) to get prompt + metadata.
+    # Resolve the workload (if any) to get prompt + metadata. A conformance
+    # suite replaces both: it carries its own prompt, tools, and checks.
     workload: Workload | None = None
+    suite: dict | None = None
+    suite_name = data.get("suite")
+    if suite_name:
+        suite = get_suite(str(suite_name))
+        if suite is None:
+            return jsonify({"error": f"unknown conformance suite '{suite_name}'"}), 404
+
     workload_name = data.get("workload")
-    if workload_name:
+    if workload_name and not suite:
         workload = Workload.query.filter_by(name=workload_name).first()
         if workload is None:
             return jsonify({"error": f"workload '{workload_name}' not found"}), 404
 
-    prompt = sanitize_prompt(data.get("prompt"))
-    if not prompt:
-        prompt = workload.prompt if workload else "Explain quantum computing in one paragraph."
+    if suite:
+        prompt = suite["prompt"]
+    else:
+        prompt = sanitize_prompt(data.get("prompt"))
+        if not prompt:
+            prompt = workload.prompt if workload else "Explain quantum computing in one paragraph."
 
     num_requests = max(1, min(num_requests, 100))
     concurrency = max(1, min(concurrency, 20))
@@ -281,10 +294,37 @@ def run_benchmark() -> tuple[Response, int]:
                 concurrency=concurrency,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                tools=suite.get("tools") if suite else None,
+                tool_choice=suite.get("tool_choice") if suite else None,
             )
+
+            # Optional conformance validation of the responses.
+            conformance_out = None
+            conformance_summary = None
+            if suite:
+                from conformance import apply_checks
+
+                details = list(result.request_details)
+                for i, err in enumerate(result.per_request_errors):
+                    if i < len(details):
+                        details[i] = dict(details[i], error=err)
+                conformance_out = apply_checks(suite["checks"], details)
+                conformance_summary = {
+                    "suite": suite["name"],
+                    "score": conformance_out["score"],
+                    "passed": conformance_out["passed"],
+                    "failed": conformance_out["failed"],
+                    "total": conformance_out["total"],
+                    "by_check": conformance_out["by_check"],
+                }
 
             # Persist each request as a Result row belonging to this run
             for i in range(result.num_requests):
+                conf_passed = None
+                conf_detail = None
+                if conformance_out is not None and i < len(conformance_out["per_request"]):
+                    conf_passed = conformance_out["per_request"][i]
+                    conf_detail = json.dumps(conformance_out["per_request_detail"][i])
                 row = Result(
                     endpoint_id=endpoint.id,
                     run_id=run.id,
@@ -295,12 +335,17 @@ def run_benchmark() -> tuple[Response, int]:
                     output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
                     success=result.success[i] if i < len(result.success) else False,
                     error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
+                    conformance_passed=conf_passed,
+                    conformance_detail=conf_detail,
                 )
                 db.session.add(row)
 
             summary = result.summary()
             summary["workload"] = workload.name if workload else None
             summary["workload_category"] = workload.category if workload else None
+            if conformance_summary:
+                summary["suite"] = conformance_summary["suite"]
+                summary["conformance"] = conformance_summary
             run.summary = summary
             run.finished_at = datetime.now(timezone.utc)
             db.session.commit()
@@ -357,6 +402,13 @@ def create_workload() -> tuple[Response, int] | Response:
     db.session.add(workload)
     db.session.commit()
     return jsonify(workload.to_dict()), 201
+
+
+@app.get("/api/conformance/suites")
+@csrf.exempt
+def list_conformance_suites() -> Response:
+    """List built-in conformance suites (structured output, tool calling, ...)."""
+    return jsonify({"suites": public_suites()})
 
 
 @app.get("/api/runs")

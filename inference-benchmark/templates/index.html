@@ -28,6 +28,13 @@
                 <select id="workloadSelect"></select>
             </div>
             <p id="workloadDesc" class="muted small"></p>
+            <div class="form-group">
+                <label for="suiteSelect">Conformance suite (optional validation)</label>
+                <select id="suiteSelect">
+                    <option value="">None — performance only</option>
+                </select>
+            </div>
+            <p id="suiteDesc" class="muted small"></p>
             <div class="form-group hidden" id="customPromptGroup">
                 <label for="promptBox">Custom prompt</label>
                 <textarea id="promptBox" rows="4" placeholder="Enter a custom prompt..."></textarea>

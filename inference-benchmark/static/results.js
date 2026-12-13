@@ -57,6 +57,10 @@ async function loadRuns() {
     for (const run of data.runs || []) {
         const s = run.summary || {};
         const successPct = s.success_rate !== undefined ? (s.success_rate * 100).toFixed(0) + "%" : "—";
+        const conf = s.conformance;
+        const confCell = conf
+            ? `<span class="badge ${conf.score >= 0.99 ? "good" : conf.score >= 0.5 ? "" : "danger"}" title="${esc(conf.suite)}: ${conf.passed}/${conf.total} passed">${(conf.score * 100).toFixed(0)}%</span>`
+            : '<span class="muted">—</span>';
         const tr = document.createElement("tr");
         tr.className = "clickable-row";
         tr.onclick = () => { window.location.hash = `#/run/${run.id}`; };
@@ -71,7 +75,8 @@ async function loadRuns() {
             <td class="num ${s.success_rate >= 0.99 ? "good" : ""}">${successPct}</td>
             <td class="num">${fmt(s.ttft_ms?.p50, 0, " ms")}</td>
             <td class="num">${fmt(s.decode_tps?.p50, 1, " tok/s")}</td>
-            <td class="num">${fmt(s.aggregate_output_tps, 1, " tok/s")}</td>`;
+            <td class="num">${fmt(s.aggregate_output_tps, 1, " tok/s")}</td>
+            <td class="num">${confCell}</td>`;
         tbody.appendChild(tr);
     }
     if (!(data.runs || []).length) {
@@ -115,6 +120,18 @@ async function loadRunDetail(runId) {
                 <div class="stat"><div class="label">Throughput</div><div class="value accent">${fmt(s.aggregate_output_tps)} tok/s</div></div>
                 <div class="stat"><div class="label">Tokens in/out</div><div class="value">${s.total_input_tokens ?? "—"} / ${s.total_output_tokens ?? "—"}</div></div>
             </div>
+            ${s.conformance ? `
+            <div class="section-header" style="margin-top:16px">
+                <h3>Conformance — ${esc(s.conformance.suite)}
+                    <span class="badge ${s.conformance.score >= 0.99 ? "good" : s.conformance.score >= 0.5 ? "" : "danger"}">${(s.conformance.score * 100).toFixed(0)}% (${s.conformance.passed}/${s.conformance.total})</span>
+                </h3>
+            </div>
+            <div class="stat-grid">
+                ${Object.entries(s.conformance.by_check || {}).map(
+                    ([name, c]) => `<div class="stat"><div class="label">✓ ${esc(name)}</div>
+                        <div class="value ${c.passed === c.total ? "good" : "bad"}">${c.passed}/${c.total}</div></div>`
+                ).join("")}
+            </div>` : ""}
         </div>
         <div class="card">
             <h3>Per-request latency</h3>
@@ -128,7 +145,9 @@ async function loadRunDetail(runId) {
             <h3>Requests</h3>
             <table>
                 <thead><tr><th>#</th><th class="num">TTFT (ms)</th><th class="num">Latency (ms)</th>
-                <th class="num">In tok</th><th class="num">Out tok</th><th>Status</th><th>Error</th></tr></thead>
+                <th class="num">In tok</th><th class="num">Out tok</th><th>Status</th>
+                ${ (data.results || []).some((r) => r.conformance_passed !== null && r.conformance_passed !== undefined) ? "<th>Conf.</th>" : ""}
+                <th>Error</th></tr></thead>
                 <tbody id="reqTable"></tbody>
             </table>
         </div>`;
@@ -139,6 +158,15 @@ async function loadRunDetail(runId) {
     const reqTable = $("reqTable");
     results.forEach((r, i) => {
         const tr = document.createElement("tr");
+        let confCell = "";
+        if (r.conformance_passed !== null && r.conformance_passed !== undefined) {
+            let tip = "";
+            try {
+                const checks = JSON.parse(r.conformance_detail || "[]");
+                tip = checks.map((c) => `${c.passed ? "✓" : "✗"} ${c.name}: ${c.detail}`).join("\n");
+            } catch { /* detail not parseable */ }
+            confCell = `<td><span class="badge ${r.conformance_passed ? "success" : "danger"}" title="${esc(tip)}">${r.conformance_passed ? "pass" : "fail"}</span></td>`;
+        }
         tr.innerHTML = `
             <td>${i + 1}</td>
             <td class="num">${fmt(r.ttft_ms, 1)}</td>
@@ -146,6 +174,7 @@ async function loadRunDetail(runId) {
             <td class="num">${r.input_tokens ?? "—"}</td>
             <td class="num">${r.output_tokens ?? "—"}</td>
             <td>${r.success ? '<span class="badge success">ok</span>' : '<span class="badge danger">fail</span>'}</td>
+            ${confCell}
             <td class="muted small">${esc(r.error_message || "")}</td>`;
         reqTable.appendChild(tr);
     });
