@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from flask import Flask, Response, current_app, jsonify, render_template, request
@@ -32,7 +33,8 @@ from flask_wtf.csrf import CSRFProtect
 
 from benchmark import BenchmarkEngine
 from database import create_app, db
-from models import Endpoint, Result
+from models import BenchmarkRun, Endpoint, Report, Result, Workload
+from workloads import CATEGORIES
 
 app: Flask = create_app()
 CORS(app)
@@ -199,11 +201,22 @@ def create_endpoint() -> tuple[Response, int] | Response:
 @csrf.exempt
 @limiter.limit("20 per minute")
 def run_benchmark() -> tuple[Response, int]:
-    """Run a benchmark against one or more configured endpoints."""
+    """Run a benchmark against one or more configured endpoints.
+
+    Each endpoint is executed as its own :class:`BenchmarkRun` grouping the
+    per-request result rows. The workload (by name) selects the prompt and
+    metadata; an explicit ``prompt`` overrides it.
+    """
     data = request.get_json(force=True) or {}
-    num_requests = int(data.get("num_requests", 10))
+    num_requests = int(data.get("num_requests", data.get("requests", 10)))
     concurrency = int(data.get("concurrency", 5))
-    prompt = sanitize_prompt(data.get("prompt")) or "Explain quantum computing in one paragraph."
+    temperature = data.get("temperature")
+    max_tokens = data.get("max_tokens")
+    if temperature is not None:
+        temperature = float(temperature)
+    if max_tokens is not None:
+        max_tokens = int(max_tokens)
+
     endpoints_in = data.get("endpoints") or []
     single_name = data.get("endpoint_name")
 
@@ -213,10 +226,23 @@ def run_benchmark() -> tuple[Response, int]:
     if not endpoints_in:
         return jsonify({"error": "endpoint_name or endpoints is required"}), 400
 
+    # Resolve the workload (if any) to get prompt + metadata.
+    workload: Workload | None = None
+    workload_name = data.get("workload")
+    if workload_name:
+        workload = Workload.query.filter_by(name=workload_name).first()
+        if workload is None:
+            return jsonify({"error": f"workload '{workload_name}' not found"}), 404
+
+    prompt = sanitize_prompt(data.get("prompt"))
+    if not prompt:
+        prompt = workload.prompt if workload else "Explain quantum computing in one paragraph."
+
     num_requests = max(1, min(num_requests, 100))
     concurrency = max(1, min(concurrency, 20))
 
     summaries = []
+    run_ids = []
     for ep in endpoints_in:
         ep_name = ep.get("name")
         ep_url = ep.get("url")
@@ -233,34 +259,179 @@ def run_benchmark() -> tuple[Response, int]:
         url = ep_url or endpoint.url
         model = ep_model or endpoint.model_name
 
-        result = engine.run_sync(
-            endpoint_name=endpoint.name,
-            endpoint_url=url,
-            model_name=model,
-            prompt=prompt,
+        run = BenchmarkRun(
+            endpoint_id=endpoint.id,
+            workload_id=workload.id if workload else None,
             num_requests=num_requests,
             concurrency=concurrency,
+            temperature=temperature,
+            max_tokens=max_tokens,
         )
-
-        # Persist each request as a Result row
-        for i in range(result.num_requests):
-            row = Result(
-                endpoint_id=endpoint.id,
-                ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
-                latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
-                tokens_generated=result.tokens_generated[i] if i < len(result.tokens_generated) else None,
-                input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
-                output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
-                success=result.success[i] if i < len(result.success) else False,
-                error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
-            )
-            db.session.add(row)
+        db.session.add(run)
         db.session.commit()
+        run_ids.append(run.id)
 
-        summaries.append(result.summary())
+        try:
+            result = engine.run_sync(
+                endpoint_name=endpoint.name,
+                endpoint_url=url,
+                model_name=model,
+                prompt=prompt,
+                num_requests=num_requests,
+                concurrency=concurrency,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+            # Persist each request as a Result row belonging to this run
+            for i in range(result.num_requests):
+                row = Result(
+                    endpoint_id=endpoint.id,
+                    run_id=run.id,
+                    ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
+                    latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
+                    tokens_generated=result.tokens_generated[i] if i < len(result.tokens_generated) else None,
+                    input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
+                    output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
+                    success=result.success[i] if i < len(result.success) else False,
+                    error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
+                )
+                db.session.add(row)
+
+            summary = result.summary()
+            summary["workload"] = workload.name if workload else None
+            summary["workload_category"] = workload.category if workload else None
+            run.summary = summary
+            run.finished_at = datetime.now(timezone.utc)
+            db.session.commit()
+            summaries.append(summary)
+        except Exception as exc:  # noqa: BLE001
+            db.session.rollback()
+            run = BenchmarkRun.query.get(run.id)
+            if run is not None:
+                run.summary = {"endpoint_name": endpoint.name, "error": f"run failed: {exc}"}
+                run.finished_at = datetime.now(timezone.utc)
+                db.session.commit()
+            summaries.append({"endpoint_name": endpoint.name, "error": f"run failed: {exc}"})
 
     cache_clear()
-    return jsonify({"summaries": summaries}), 200
+    return jsonify({"summaries": summaries, "run_ids": run_ids}), 200
+
+
+@app.get("/api/workloads")
+@csrf.exempt
+def list_workloads() -> Response:
+    """List workload profiles (built-in + custom)."""
+    workloads = Workload.query.order_by(Workload.category, Workload.name).all()
+    return jsonify({"workloads": [w.to_dict() for w in workloads]})
+
+
+@app.post("/api/workloads")
+@csrf.exempt
+@limiter.limit("30 per minute")
+def create_workload() -> tuple[Response, int] | Response:
+    """Create a custom workload profile."""
+    data = request.get_json(force=True) or {}
+    name = data.get("name")
+    prompt = data.get("prompt")
+    category = data.get("category", "custom")
+
+    if not name or not prompt:
+        return jsonify({"error": "name and prompt are required"}), 400
+    if not _valid_name(name):
+        return jsonify({"error": "name must be alphanumeric with optional _ or -"}), 400
+    if category not in (*CATEGORIES, "custom"):
+        return jsonify({"error": f"category must be one of {', '.join(CATEGORIES)} or custom"}), 400
+
+    if Workload.query.filter_by(name=name).first():
+        return jsonify({"error": f"Workload '{name}' already exists"}), 409
+
+    workload = Workload(
+        name=name,
+        category=category,
+        description=data.get("description"),
+        prompt=str(prompt)[:8000],
+        expected_output_tokens=data.get("expected_output_tokens"),
+        is_builtin=False,
+    )
+    db.session.add(workload)
+    db.session.commit()
+    return jsonify(workload.to_dict()), 201
+
+
+@app.get("/api/runs")
+@csrf.exempt
+def list_runs() -> Response:
+    """List benchmark runs, newest first, with optional filters."""
+    endpoint_name = request.args.get("endpoint_name")
+    workload_name = request.args.get("workload")
+    limit = min(200, max(1, int(request.args.get("limit", 50))))
+
+    query = BenchmarkRun.query.join(Endpoint, BenchmarkRun.endpoint_id == Endpoint.id)
+    if endpoint_name:
+        query = query.filter(Endpoint.name == endpoint_name)
+    if workload_name:
+        query = query.join(Workload, BenchmarkRun.workload_id == Workload.id).filter(
+            Workload.name == workload_name
+        )
+
+    runs = query.order_by(BenchmarkRun.started_at.desc()).limit(limit).all()  # type: ignore[attr-defined]
+    return jsonify({"runs": [r.to_dict() for r in runs]})
+
+
+@app.get("/api/runs/<int:run_id>")
+@csrf.exempt
+def get_run(run_id: int) -> Response:
+    """Get a single run with its per-request results."""
+    run = BenchmarkRun.query.get_or_404(run_id)
+    results = run.results.order_by(Result.id).all()  # type: ignore[union-attr]
+    return jsonify({"run": run.to_dict(), "results": [r.to_dict() for r in results]})
+
+
+@app.get("/reports")
+def reports_page() -> str:
+    """Serve the reports list page."""
+    return render_template("reports.html")
+
+
+@app.get("/reports/<int:report_id>")
+def view_report(report_id: int) -> tuple[Response, int] | Response:
+    """Render a stored report's HTML."""
+    report = Report.query.get_or_404(report_id)
+    if not report.html:
+        return jsonify({"error": "report has no rendered HTML"}), 404
+    return Response(report.html, mimetype="text/html")
+
+
+@app.get("/api/reports")
+@csrf.exempt
+def list_reports() -> Response:
+    """List generated reports, newest first."""
+    limit = min(100, max(1, int(request.args.get("limit", 20))))
+    reports = Report.query.order_by(Report.created_at.desc()).limit(limit).all()  # type: ignore[attr-defined]
+    return jsonify({"reports": [r.to_dict() for r in reports]})
+
+
+@app.post("/api/reports/generate")
+@csrf.exempt
+@limiter.limit("5 per minute")
+def generate_report_route() -> tuple[Response, int]:
+    """Generate a report from stored runs (optionally with an LLM judge)."""
+    from report import generate_report
+
+    data = request.get_json(force=True) or {}
+    window_days = min(365, max(1, int(data.get("window_days", 7))))
+    judge_endpoint = data.get("judge_endpoint")
+    try:
+        report = generate_report(
+            window_days=window_days,
+            judge_endpoint_name=judge_endpoint,
+            title=data.get("title"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"report generation failed: {exc}"}), 500
+    cache_clear()
+    return jsonify({"report": report.to_dict()}), 201
 
 
 @app.get("/")

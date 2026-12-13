@@ -1,0 +1,211 @@
+/* Console page: workloads, endpoints, benchmark runs. */
+
+const $ = (id) => document.getElementById(id);
+
+const fmt = (v, digits = 1, suffix = "") =>
+    v === null || v === undefined ? "—" : `${Number(v).toFixed(digits)}${suffix}`;
+
+const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+
+// ---------------------------------------------------------------- workloads
+
+let workloads = [];
+
+async function loadWorkloads() {
+    const res = await fetch("/api/workloads");
+    const data = await res.json();
+    workloads = data.workloads || [];
+
+    const select = $("workloadSelect");
+    select.innerHTML = "";
+
+    const custom = document.createElement("option");
+    custom.value = "__custom__";
+    custom.textContent = "Custom prompt…";
+    select.appendChild(custom);
+
+    const byCategory = {};
+    for (const w of workloads) {
+        (byCategory[w.category] ||= []).push(w);
+    }
+    for (const [category, items] of Object.entries(byCategory)) {
+        const group = document.createElement("optgroup");
+        group.label = category;
+        for (const w of items) {
+            const opt = document.createElement("option");
+            opt.value = w.name;
+            const tokens = w.expected_output_tokens ? ` ~${w.expected_output_tokens} tok out` : "";
+            opt.textContent = `${w.name}${tokens}`;
+            group.appendChild(opt);
+        }
+        select.appendChild(group);
+    }
+    select.value = workloads.length ? workloads[0].name : "__custom__";
+    updateWorkloadInfo();
+    select.onchange = updateWorkloadInfo;
+}
+
+function updateWorkloadInfo() {
+    const name = $("workloadSelect").value;
+    const w = workloads.find((x) => x.name === name);
+    const desc = $("workloadDesc");
+    const customGroup = $("customPromptGroup");
+    if (w) {
+        desc.textContent = `${w.description || ""}${w.expected_output_tokens ? ` · expected ~${w.expected_output_tokens} output tokens` : ""}`;
+        customGroup.classList.add("hidden");
+    } else {
+        desc.textContent = "Write your own prompt below.";
+        customGroup.classList.remove("hidden");
+    }
+}
+
+// ---------------------------------------------------------------- endpoints
+
+async function refreshEndpoints() {
+    const res = await fetch("/api/endpoints");
+    const data = await res.json();
+    const tbody = $("endpointTable");
+    tbody.innerHTML = "";
+    for (const ep of data.endpoints || []) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+            <td><input type="checkbox" class="ep-check" value="${esc(ep.name)}" checked ${ep.is_active ? "" : "disabled"}></td>
+            <td>${esc(ep.name)} ${ep.is_active ? "" : '<span class="badge danger">inactive</span>'}</td>
+            <td class="muted small">${esc(ep.url)}</td>
+            <td>${esc(ep.model_name)}</td>`;
+        tbody.appendChild(tr);
+    }
+    if (!(data.endpoints || []).length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="muted">No endpoints yet — add one below.</td></tr>';
+    }
+}
+
+async function addEndpoint() {
+    const name = $("newName").value.trim();
+    const url = $("newUrl").value.trim();
+    const model = $("newModel").value.trim();
+    if (!name || !url || !model) {
+        showStatus("Name, URL and model are all required", "error");
+        return;
+    }
+    const res = await fetch("/api/endpoints", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, url, model_name: model }),
+    });
+    if (res.ok) {
+        $("newName").value = ""; $("newUrl").value = ""; $("newModel").value = "";
+        showStatus(`Endpoint '${name}' saved`, "success");
+        refreshEndpoints();
+    } else {
+        const data = await res.json().catch(() => ({}));
+        showStatus(data.error || "Failed to add endpoint", "error");
+    }
+}
+
+// ---------------------------------------------------------------- run
+
+function showStatus(message, type = "info") {
+    const area = $("statusArea");
+    area.textContent = message;
+    area.classList.remove("hidden");
+    area.style.background =
+        type === "success" ? "rgba(34,197,94,.10)" :
+        type === "error" ? "rgba(239,68,68,.10)" : "rgba(56,189,248,.10)";
+    if (type !== "info") setTimeout(() => area.classList.add("hidden"), 4000);
+}
+
+async function runBenchmark() {
+    const workloadName = $("workloadSelect").value;
+    const payload = {
+        num_requests: parseInt($("numRequests").value, 10) || 10,
+        concurrency: parseInt($("concurrency").value, 10) || 5,
+        endpoints: [...document.querySelectorAll(".ep-check:checked")].map((c) => ({ name: c.value })),
+    };
+    if (workloadName !== "__custom__") payload.workload = workloadName;
+    else payload.prompt = $("promptBox").value;
+
+    const temp = $("temperature").value;
+    const maxTok = $("maxTokens").value;
+    if (temp !== "") payload.temperature = parseFloat(temp);
+    if (maxTok !== "") payload.max_tokens = parseInt(maxTok, 10);
+
+    if (!payload.endpoints.length) {
+        showStatus("Select at least one endpoint", "error");
+        return;
+    }
+
+    const btn = $("runBtn");
+    btn.disabled = true;
+    showStatus("Running benchmark… (this blocks until all requests complete)", "info");
+
+    try {
+        const res = await fetch("/api/run-benchmark", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Benchmark failed");
+        showStatus("Benchmark complete", "success");
+        renderSummaries(data.summaries || [], data.run_ids || []);
+    } catch (err) {
+        showStatus(`Benchmark failed: ${err.message}`, "error");
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+function stat(label, value, cls = "") {
+    return `<div class="stat"><div class="label">${label}</div><div class="value ${cls}">${value}</div></div>`;
+}
+
+function renderSummaries(summaries, runIds) {
+    const container = $("resultsContainer");
+    container.innerHTML = "";
+    summaries.forEach((s, i) => {
+        const runId = runIds[i];
+        if (s.error) {
+            container.innerHTML += `<div class="card"><h3>${esc(s.endpoint_name)}</h3>
+                <p class="bad" style="color:var(--danger)">${esc(s.error)}</p></div>`;
+            return;
+        }
+        const successPct = ((s.success_rate || 0) * 100).toFixed(1);
+        container.innerHTML += `
+        <div class="card result-card">
+            <div class="section-header">
+                <h3>${esc(s.endpoint_name)} <span class="badge">${esc(s.model_name)}</span>
+                    ${s.workload ? `<span class="badge">${esc(s.workload)}</span>` : ""}</h3>
+            </div>
+            <div class="stat-grid">
+                ${stat("Success", `${successPct}%`, successPct >= 99 ? "good" : "")}
+                ${stat("TTFT p50", fmt(s.ttft_ms?.p50, 0, " ms"))}
+                ${stat("TTFT p95", fmt(s.ttft_ms?.p95, 0, " ms"))}
+                ${stat("Decode", fmt(s.decode_tps?.p50, 1, " tok/s"), "accent")}
+                ${stat("Prefill", fmt(s.prefill_tps?.p50, 0, " tok/s"))}
+                ${stat("Throughput", fmt(s.aggregate_output_tps, 1, " tok/s"), "accent")}
+                ${stat("ITL p50", fmt(s.inter_token_latency_ms?.p50, 1, " ms"))}
+                ${stat("Latency p50", fmt(s.latency_ms?.p50, 0, " ms"))}
+                ${stat("Output tokens", s.total_output_tokens ?? "—")}
+                ${stat("Requests", `${s.successful_requests}/${s.num_requests}`)}
+            </div>
+            <p class="muted small" style="margin-top:12px">
+                Wall time ${fmt(s.wall_time_s, 1, " s")} · concurrency ${s.concurrency}
+                ${runId ? ` · <a href="/results#/run/${runId}" style="color:var(--accent)">full run details →</a>` : ""}
+            </p>
+        </div>`;
+    });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+    loadWorkloads();
+    refreshEndpoints();
+    if (window.Chart) {
+        Chart.defaults.font.family = "'Inter', 'Segoe UI', Arial, sans-serif";
+        Chart.defaults.color = "#94a3b8";
+        Chart.defaults.borderColor = "#334155";
+    }
+});

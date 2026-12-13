@@ -94,11 +94,28 @@ def _ensure_endpoint(
     return None
 
 
-def _persist_result(endpoint: Endpoint, result) -> None:
-    """Persist a BenchmarkResult as Result rows in the database."""
+def _persist_result(endpoint: Endpoint, result, workload_name: str | None = None) -> None:
+    """Persist a BenchmarkResult as a BenchmarkRun with its per-request rows."""
+    from datetime import datetime, timezone
+
+    from models import BenchmarkRun, Workload
+
+    workload = Workload.query.filter_by(name=workload_name).first() if workload_name else None
+    run = BenchmarkRun(
+        endpoint_id=endpoint.id,
+        workload_id=workload.id if workload else None,
+        num_requests=result.num_requests,
+        concurrency=result.concurrency,
+        summary=result.summary(),
+        finished_at=datetime.now(timezone.utc),
+    )
+    db.session.add(run)
+    db.session.commit()
+
     for i in range(result.num_requests):
         row = Result(
             endpoint_id=endpoint.id,
+            run_id=run.id,
             ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
             latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
             tokens_generated=(
@@ -156,29 +173,35 @@ def cli(ctx: click.Context, config: str | None) -> None:
 @click.option("--endpoint", default=None, help="Name of a configured endpoint.")
 @click.option("--url", default=None, help="Endpoint URL (ad-hoc benchmark).")
 @click.option("--model", default=None, help="Model name (ad-hoc benchmark).")
+@click.option("--workload", default=None, help="Workload profile name (provides the prompt).")
 @click.option(
     "--prompt",
-    default="Explain quantum computing in simple terms.",
-    help="Prompt to send for inference.",
+    default=None,
+    help="Prompt to send for inference (overrides --workload).",
 )
 @click.option("--num-requests", default=10, type=int, help="Number of requests.")
 @click.option("--concurrency", default=5, type=int, help="Max concurrent requests.")
+@click.option("--temperature", default=None, type=float, help="Sampling temperature.")
+@click.option("--max-tokens", default=None, type=int, help="Cap on generated tokens.")
 @click.pass_context
 def run(
     ctx: click.Context,
     endpoint: str | None,
     url: str | None,
     model: str | None,
-    prompt: str,
+    workload: str | None,
+    prompt: str | None,
     num_requests: int,
     concurrency: int,
+    temperature: float | None,
+    max_tokens: int | None,
 ) -> None:
     """Run a benchmark and persist results to the database."""
     cfg = ctx.obj.get("config", {})
     endpoint = endpoint or cfg.get("endpoint")
     url = url or cfg.get("url")
     model = model or cfg.get("model")
-    prompt = prompt or cfg.get("prompt", prompt)
+    workload = workload or cfg.get("workload")
     num_requests = num_requests or cfg.get("num_requests", num_requests)
     concurrency = concurrency or cfg.get("concurrency", concurrency)
 
@@ -187,9 +210,24 @@ def run(
     if target is None:
         sys.exit(1)
 
+    # Resolve the prompt: explicit --prompt wins, then workload, then default.
+    if prompt is None:
+        prompt = cfg.get("prompt")
+    if prompt is None and workload:
+        from models import Workload
+
+        wl = Workload.query.filter_by(name=workload).first()
+        if wl is None:
+            click.echo(f"Workload '{workload}' not found in database.", err=True)
+            sys.exit(1)
+        prompt = wl.prompt
+    if prompt is None:
+        prompt = "Explain quantum computing in simple terms."
+
     click.echo(
         f"Running benchmark against '{target.name}' ({target.url}) "
-        f"model={target.model_name} requests={num_requests} concurrency={concurrency} ..."
+        f"model={target.model_name} requests={num_requests} concurrency={concurrency} "
+        f"workload={workload or 'custom'} ..."
     )
 
     engine = BenchmarkEngine()
@@ -200,12 +238,34 @@ def run(
         prompt=prompt,
         num_requests=num_requests,
         concurrency=concurrency,
+        temperature=temperature,
+        max_tokens=max_tokens,
     )
 
-    _persist_result(target, result)
+    _persist_result(target, result, workload_name=workload)
     summary = result.summary()
+    summary["workload"] = workload
     click.echo("\nBenchmark complete.")
     click.echo(_format_summary(summary))
+
+
+@cli.command()
+def workloads() -> None:
+    """List available workload profiles."""
+    from models import Workload
+
+    _get_app()
+    rows = Workload.query.order_by(Workload.category, Workload.name).all()
+    if not rows:
+        click.echo("No workloads found.")
+        return
+    click.echo(f"{'Name':<20} {'Category':<14} {'~Out tokens':<12} {'Built-in':<9} Description")
+    click.echo("-" * 100)
+    for w in rows:
+        click.echo(
+            f"{w.name:<20} {w.category:<14} {str(w.expected_output_tokens or '-'):<12} "
+            f"{'yes' if w.is_builtin else 'no':<9} {(w.description or '')[:40]}"
+        )
 
 
 @cli.command(name="list-results")
@@ -318,6 +378,64 @@ def export(
         click.echo(f"Exported {len(data)} results to {output} ({fmt})")
     else:
         click.echo(payload)
+
+
+@cli.group()
+def report() -> None:
+    """Generate and list analysis reports."""
+
+
+@report.command(name="generate")
+@click.option("--window-days", default=7, type=int, help="Days of run history to aggregate.")
+@click.option(
+    "--judge-endpoint",
+    default=None,
+    help="Name of a configured endpoint to use as the LLM judge (enables intelligence ranking).",
+)
+@click.option("--title", default=None, help="Report title (defaults to a dated title).")
+@click.option("--output", default=None, help="Also write the report HTML to this file.")
+@click.pass_context
+def report_generate(
+    ctx: click.Context, window_days: int, judge_endpoint: str | None, title: str | None, output: str | None
+) -> None:
+    """Generate a performance report from stored benchmark runs."""
+    from report import generate_report
+
+    cfg = ctx.obj.get("config", {})
+    _get_app()
+
+    judge = judge_endpoint or cfg.get("judge_endpoint")
+    try:
+        rep = generate_report(
+            window_days=window_days, judge_endpoint_name=judge, title=title, save=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"Report generation failed: {exc}", err=True)
+        sys.exit(1)
+
+    click.echo(f"Report #{rep.id}: {rep.title}")
+    click.echo(f"View it at: /reports/{rep.id}")
+    if output:
+        Path(output).write_text(rep.html or "", encoding="utf-8")
+        click.echo(f"HTML written to: {output}")
+
+
+@report.command(name="list")
+@click.pass_context
+def report_list(ctx: click.Context) -> None:
+    """List generated reports."""
+    from models import Report as ReportModel
+
+    _get_app()
+    rows = ReportModel.query.order_by(ReportModel.created_at.desc()).limit(20).all()  # type: ignore[attr-defined]
+    if not rows:
+        click.echo("No reports found. Generate one with: cli.py report generate")
+        return
+    for r in rows:
+        click.echo(
+            f"#{r.id:<4} {r.title}  (window {r.window_days}d, "
+            f"created {r.created_at.isoformat() if r.created_at else '?'}; view at /reports/{r.id})"
+        )
 
 
 if __name__ == "__main__":

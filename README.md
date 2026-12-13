@@ -4,12 +4,16 @@ Benchmark and compare LLM inference endpoints. Measure time-to-first-token (TTFT
 
 ## Features
 
-- **Benchmark runner** — concurrent requests against any OpenAI-compatible `/v1/chat/completions` endpoint, with TTFT, latency, and tokens/sec per request.
-- **Web UI** — configure endpoints, run benchmarks, and explore results with per-endpoint stats, comparison tables, and Chart.js time-series.
-- **REST API** — create endpoints, run benchmarks, list/fetch results, and get aggregate summaries.
-- **CLI** — `run`, `list-results`, and `export` commands for scripting and CI.
-- **Persistence** — SQLite (or any SQLAlchemy-backed DB) stores endpoints and per-request results.
-- **Tests + CI** — 52 tests (unit + integration, incl. SSE-parsing tests against a real local server) run on every push via GitHub Actions.
+- **Benchmark runner** — concurrent requests against any OpenAI-compatible `/v1/chat/completions` endpoint, with TTFT, inter-token latency, and tokens/sec per request.
+- **Workload profiles** — built-in work types (chat, prose, code, reasoning, summarization, structured JSON) with distinct input/output profiles; add your own via API or CLI.
+- **Hardware-oriented metrics** — decode tok/s (generation speed), prefill tok/s (prompt-processing speed), aggregate throughput under concurrency, all with p50/p95/p99.
+- **Run history** — every benchmark is a stored `BenchmarkRun` grouping its per-request results; compare the latest run per endpoint × workload.
+- **Web UI** — configure endpoints, pick a workload, run benchmarks, and explore runs, comparisons, and charts.
+- **Reports** — deterministic periodic reports (fastest decode, lowest TTFT, most reliable, best for code, highest throughput) with an optional LLM judge for the intelligence ranking; viewable in the browser and storable as standalone HTML.
+- **REST API** — create endpoints/workloads, run benchmarks, list/fetch runs and results, generate reports.
+- **CLI** — `run`, `workloads`, `list-results`, `export`, and `report generate/list` commands for scripting and CI.
+- **Persistence** — SQLite (or any SQLAlchemy-backed DB) stores endpoints, workloads, runs, per-request results, and reports.
+- **Tests + CI** — 84 tests (unit + integration, incl. SSE-parsing and report-pipeline tests against real local servers) run on every push via GitHub Actions.
 
 ## Install
 
@@ -126,6 +130,31 @@ uv run python cli.py export --format csv --output results.csv --endpoint local-l
 
 Options: `--endpoint`, `--limit`, `--format (json\|csv)`, `--output`.
 
+### `workloads`
+
+List available workload profiles (built-in + custom).
+
+```bash
+uv run python cli.py workloads
+```
+
+### `report`
+
+Generate and list analysis reports.
+
+```bash
+# Deterministic leaders over the last 7 days of runs
+uv run python cli.py report generate --window-days 7
+
+# With an LLM judge endpoint (adds the intelligence ranking)
+uv run python cli.py report generate --window-days 7 --judge-endpoint my-judge
+
+# Also write a standalone HTML file (publishable anywhere)
+uv run python cli.py report generate --output weekly.html
+
+uv run python cli.py report list
+```
+
 ## REST API
 
 Base path: `/api`
@@ -135,10 +164,24 @@ Base path: `/api`
 | `GET` | `/health` | Health check (`{"status": "ok"}`) |
 | `GET` | `/api/endpoints` | List all configured endpoints |
 | `POST` | `/api/endpoints` | Create an endpoint (`name`, `url`, `model_name`) |
-| `POST` | `/api/run-benchmark` | Run a benchmark (`endpoint_name`/`endpoints`, `num_requests`, `concurrency`, `prompt`) |
-| `GET` | `/api/results` | List results (`?endpoint_name=`, `?limit=`) |
+| `GET` | `/api/workloads` | List workload profiles (built-in + custom) |
+| `POST` | `/api/workloads` | Create a custom workload (`name`, `prompt`, `category`) |
+| `POST` | `/api/run-benchmark` | Run a benchmark (`endpoint_name`/`endpoints`, `workload`/`prompt`, `num_requests`, `concurrency`, `temperature`, `max_tokens`) |
+| `GET` | `/api/runs` | List runs (`?endpoint_name=`, `?workload=`, `?limit=`) |
+| `GET` | `/api/runs/<id>` | One run + its per-request results |
+| `GET` | `/api/results` | List per-request results (`?endpoint_name=`, `?limit=`, paginated) |
 | `GET` | `/api/results/<id>` | Get a single result by ID |
 | `GET` | `/api/summary` | Aggregate summary across all results |
+| `GET` | `/api/reports` | List generated reports |
+| `POST` | `/api/reports/generate` | Generate a report (`window_days`, `judge_endpoint`, `title`) |
+
+### Web pages
+
+| Page | Description |
+|------|-------------|
+| `/` | Console: pick workload + endpoints, set parameters, run, see inline stats |
+| `/results` | Run history, per-run detail with charts, workload comparison view |
+| `/reports` | Generate and browse reports; `/reports/<id>` renders a report |
 
 ### Request / response shapes
 
@@ -169,6 +212,61 @@ Each summary includes `endpoint_name`, `model_name`, `num_requests`, `concurrenc
 
 Response: `{ "results": [ { id, endpoint_name, ttft_ms, latency_ms, tokens_generated, input_tokens, output_tokens, success, error_message, created_at } ] }`
 
+## Workloads
+
+Workloads describe *types* of inference work. Eight are built in (seeded automatically):
+
+| Workload | Category | Profile |
+|----------|----------|---------|
+| `chat-quick` | chat | Tiny input, tiny output — baseline latency |
+| `prose-explain` | prose | Short explanatory writing |
+| `prose-essay` | prose | ~600-word essay — decode-heavy |
+| `code-function` | code | Algorithm implementation |
+| `code-debug` | code | Bug explanation + fix |
+| `reasoning-math` | reasoning | Multi-step word problem |
+| `summarize` | summarization | Long input → 3 bullets — prefill-heavy |
+| `extract-json` | structured | Strict JSON extraction |
+
+Different workloads stress different parts of the stack: decode-heavy workloads measure
+generation throughput (memory-bandwidth bound), while `summarize` stresses prefill
+(compute bound). Comparing an endpoint across workloads tells you how the model +
+hardware behave under different load shapes.
+
+Add your own:
+
+```bash
+curl -X POST http://localhost:5000/api/workloads \
+  -H "Content-Type: application/json" \
+  -d '{"name":"my-task","prompt":"...","category":"custom","description":"my workload"}'
+```
+
+## Reports
+
+Reports aggregate stored runs over a window and pick deterministic leaders:
+**fastest decode**, **lowest TTFT**, **most reliable**, **best for code**, and
+**highest aggregate throughput** — plus an optional **LLM judge** ranking: every
+tested endpoint is probed with a shared creative prompt, and a configured judge
+endpoint scores the responses (the "most intelligent" ranking). Judge scores are
+one-sample evaluations — indicative, not authoritative.
+
+Generate from the web UI (`/reports`), the API, or the CLI:
+
+```bash
+uv run python cli.py report generate --window-days 7
+uv run python cli.py report generate --window-days 7 --judge-endpoint my-judge-model
+uv run python cli.py report generate --window-days 7 --output weekly.html  # standalone HTML
+```
+
+For a weekly schedule, add a cron entry (Mondays 09:00):
+
+```cron
+0 9 * * 1 cd /path/to/ultimate_inference_speed_test/inference-benchmark && \
+  DATABASE_URL=sqlite:///benchmark.db uv run python cli.py report generate --window-days 7 --judge-endpoint my-judge-model >> /var/log/inference-report.log 2>&1
+```
+
+Reports are stored in the database and viewable at `/reports/<id>`; `--output`
+additionally writes a self-contained HTML file you can publish anywhere.
+
 ## Methodology
 
 Requests are sent as OpenAI-compatible **chat completions** (`messages` payload, `stream: true`, `stream_options.include_usage`) and responses are parsed as Server-Sent Events. For each request the benchmark measures:
@@ -176,7 +274,10 @@ Requests are sent as OpenAI-compatible **chat completions** (`messages` payload,
 - **TTFT (ms)** — time from sending the request to the first non-empty content delta (not the first network chunk; role-only deltas and keep-alive comments are ignored).
 - **Inter-token latency (ms)** — gap between consecutive content deltas.
 - **Latency (ms)** — total wall-clock time for the request to complete.
-- **Tokens per second** — `tokens_generated / (latency_ms / 1000)`.
+- **Decode tok/s** — output tokens generated after the first token, i.e. `output_tokens / (latency − ttft)`. The classic generation-speed figure (memory-bandwidth bound).
+- **Prefill tok/s** — `input_tokens / ttft`. Prompt-processing speed (compute bound; includes network round trip).
+- **Aggregate tok/s** — total output tokens across the run divided by wall time: system throughput under the configured concurrency.
+- **Tokens per second (e2e)** — `tokens_generated / (latency_ms / 1000)` for reference.
 
 Token counts prefer the server-reported `usage` object (`prompt_tokens` / `completion_tokens`); when a server omits it, output tokens fall back to a whitespace-split estimate of the streamed content. A 200 response with no content is recorded as a failure ("No content received in stream"). Servers that ignore `stream: true` and return a plain JSON body are also handled.
 
@@ -226,6 +327,8 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with
 | `tests/test_benchmark.py` | 20 | Unit tests for TTFT, percentiles, aggregation, error handling + SSE-parsing integration tests against a local aiohttp server |
 | `tests/test_api.py` | 23 | Integration tests for API endpoints via Flask test client |
 | `tests/test_database.py` | 9 | Tests for database models, factory, and ORM relationships |
+| `tests/test_workloads_runs.py` | 20 | Workload CRUD/seeding, run lifecycle, runs API, derived hardware metrics |
+| `tests/test_report.py` | 12 | Report aggregation, leaders, judge, HTML rendering, full pipeline against a local server |
 
 Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 

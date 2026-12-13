@@ -45,6 +45,7 @@ class BenchmarkResult:
     success: list[bool] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     per_request_errors: list[str | None] = field(default_factory=list)
+    wall_time_s: float | None = None
 
     def summary(self) -> dict[str, Any]:
         """Aggregate all measurements into summary statistics."""
@@ -78,6 +79,28 @@ class BenchmarkResult:
         def timed_stats(values: list[float]) -> dict[str, float | None]:
             return {**stats(values), "p50": pct(values, 50), "p95": pct(values, 95), "p99": pct(values, 99)}
 
+        # Hardware-oriented derived rates, computed per successful request:
+        # - decode rate:  output tokens generated after the first token
+        #                 (memory-bandwidth bound, the classic "tok/s" figure)
+        # - prefill rate: input tokens processed during time-to-first-token
+        #                 (compute bound; includes network round trip)
+        decode_values: list[float] = []
+        prefill_values: list[float] = []
+        for ok, lat, t, out_tok, in_tok in zip(
+            self.success, self.latency_ms, self.ttft_ms, self.output_tokens, self.input_tokens, strict=False
+        ):
+            if not ok or lat is None or t is None or out_tok is None or in_tok is None:
+                continue
+            if lat > t > 0 and out_tok > 0:
+                decode_values.append(out_tok / ((lat - t) / 1000.0))
+            if t > 0 and in_tok > 0:
+                prefill_values.append(in_tok / (t / 1000.0))
+
+        total_output = sum(t for t in self.output_tokens if t)
+        aggregate_output_tps = (
+            total_output / self.wall_time_s if self.wall_time_s and self.wall_time_s > 0 else None
+        )
+
         return {
             "endpoint_name": self.endpoint_name,
             "endpoint_url": self.endpoint_url,
@@ -91,9 +114,13 @@ class BenchmarkResult:
             "latency_ms": timed_stats(latency),
             "inter_token_latency_ms": timed_stats(itl),
             "tokens_per_second": timed_stats(tps_values),
+            "decode_tps": timed_stats(decode_values),
+            "prefill_tps": timed_stats(prefill_values),
+            "aggregate_output_tps": aggregate_output_tps,
+            "wall_time_s": self.wall_time_s,
             "total_tokens_generated": sum(t for t in self.tokens_generated if t),
             "total_input_tokens": sum(t for t in self.input_tokens if t),
-            "total_output_tokens": sum(t for t in self.output_tokens if t),
+            "total_output_tokens": total_output,
             "errors": self.errors[:10],
         }
 
@@ -106,14 +133,24 @@ class BenchmarkEngine:
         self.max_retries = max_retries
 
     @staticmethod
-    def _build_payload(model: str, prompt: str) -> dict[str, Any]:
+    def _build_payload(
+        model: str,
+        prompt: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
         """Build an OpenAI-compatible streaming chat-completions request body."""
-        return {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        return payload
 
     async def _single_request(
         self,
@@ -122,6 +159,8 @@ class BenchmarkEngine:
         model: str,
         prompt: str,
         request_id: int,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Send a single streaming chat request and measure TTFT, ITL, latency."""
         start_time = time.perf_counter()
@@ -164,7 +203,9 @@ class BenchmarkEngine:
                 content_parts.append(content)
 
         try:
-            async with session.post(url, json=self._build_payload(model, prompt)) as resp:
+            async with session.post(
+                url, json=self._build_payload(model, prompt, temperature, max_tokens)
+            ) as resp:
                 if resp.status != 200:
                     error = f"HTTP {resp.status}: {await resp.text()}"
                 else:
@@ -246,6 +287,8 @@ class BenchmarkEngine:
         prompt: str,
         num_requests: int = 10,
         concurrency: int = 5,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
     ) -> BenchmarkResult:
         """Run a benchmark with N concurrent requests against an endpoint.
 
@@ -257,6 +300,8 @@ class BenchmarkEngine:
             prompt: The prompt to send for inference.
             num_requests: Number of requests to make.
             concurrency: Maximum number of concurrent requests.
+            temperature: Optional sampling temperature.
+            max_tokens: Optional generation cap.
 
         Returns:
             BenchmarkResult containing all measurements.
@@ -277,7 +322,9 @@ class BenchmarkEngine:
                 attempts = max(1, self.max_retries)
                 r: dict[str, Any] | None = None
                 for attempt in range(attempts):
-                    r = await self._single_request(session, endpoint_url, model_name, prompt, idx)
+                    r = await self._single_request(
+                        session, endpoint_url, model_name, prompt, idx, temperature, max_tokens
+                    )
                     if r["success"]:
                         break
                     if attempt < attempts - 1:
@@ -286,9 +333,11 @@ class BenchmarkEngine:
                 return r
 
         timeout = aiohttp.ClientTimeout(total=self.timeout)
+        wall_start = time.perf_counter()
         async with aiohttp.ClientSession(timeout=timeout) as session:
             tasks = [bounded_request(session, i) for i in range(num_requests)]
             responses = await asyncio.gather(*tasks)
+        result.wall_time_s = time.perf_counter() - wall_start
 
         for r in responses:
             result.ttft_ms.append(r["ttft_ms"])
@@ -314,6 +363,8 @@ class BenchmarkEngine:
         prompt: str,
         num_requests: int = 10,
         concurrency: int = 5,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
     ) -> BenchmarkResult:
         """Synchronous wrapper around run_single_benchmark.
 
@@ -324,6 +375,8 @@ class BenchmarkEngine:
             prompt: The prompt to send for inference.
             num_requests: Number of requests to make.
             concurrency: Maximum number of concurrent requests.
+            temperature: Optional sampling temperature.
+            max_tokens: Optional generation cap.
 
         Returns:
             BenchmarkResult containing all measurements.
@@ -336,5 +389,43 @@ class BenchmarkEngine:
                 prompt=prompt,
                 num_requests=num_requests,
                 concurrency=concurrency,
+                temperature=temperature,
+                max_tokens=max_tokens,
             )
         )
+
+
+async def _chat_once_async(
+    url: str, model: str, prompt: str, timeout: float
+) -> str | None:
+    """One non-streaming chat-completions call; returns assistant text."""
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+    }
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=timeout)
+        ) as session, session.post(url, json=payload) as resp:
+            if resp.status != 200:
+                return None
+            body = await resp.json()
+        choices = body.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            message = choices[0].get("message") or {}
+            content = message.get("content")
+            if content:
+                return str(content)
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def chat_once(url: str, model: str, prompt: str, timeout: float = 120.0) -> str | None:
+    """Synchronous single-shot chat call used by report generation.
+
+    Returns the assistant's text, or None on any failure (callers treat
+    None as 'no sample available').
+    """
+    return asyncio.run(_chat_once_async(url, model, prompt, timeout))
