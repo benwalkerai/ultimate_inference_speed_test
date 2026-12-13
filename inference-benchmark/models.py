@@ -60,6 +60,7 @@ class Result(db.Model):  # type: ignore
     error_message: str | None = db.Column(db.Text, nullable=True)  # type: ignore
     conformance_passed: bool | None = db.Column(db.Boolean, nullable=True)  # type: ignore
     conformance_detail: str | None = db.Column(db.Text, nullable=True)  # type: ignore
+    outcome: str | None = db.Column(db.String(30), nullable=True)  # type: ignore
     created_at: datetime = db.Column(db.DateTime, default=_utcnow, nullable=False, index=True)  # type: ignore
 
     def to_dict(self) -> dict[str, object]:
@@ -77,6 +78,7 @@ class Result(db.Model):  # type: ignore
             "error_message": self.error_message,
             "conformance_passed": self.conformance_passed,
             "conformance_detail": self.conformance_detail,
+            "outcome": self.outcome,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 

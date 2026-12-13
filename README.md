@@ -139,6 +139,20 @@ List available workload profiles (built-in + custom).
 uv run python cli.py workloads
 ```
 
+### `sweep`
+
+Concurrency sweep: run the same workload at ascending concurrency levels,
+report where throughput saturates (and, with SLOs, the best goodput operating
+point). Every level is stored as its own run.
+
+```bash
+uv run python cli.py sweep --endpoint local-llama --workload chat-quick --levels 1,2,4,8
+uv run python cli.py sweep --endpoint local-llama --workload prose-essay --levels 2,4,8,16 --slo-ttft-ms 500 --slo-itl-ms 50
+```
+
+Options: `--endpoint`/`--url`/`--model`, `--workload`/`--prompt`, `--levels`,
+`--num-requests`, `--warmup`, `--slo-ttft-ms`, `--slo-itl-ms`.
+
 ### `report`
 
 Generate and list analysis reports.
@@ -147,7 +161,7 @@ Generate and list analysis reports.
 # Deterministic leaders over the last 7 days of runs
 uv run python cli.py report generate --window-days 7
 
-# With an LLM judge endpoint (adds the intelligence ranking)
+# With an LLM judge endpoint (adds the qualitative quality spot-check)
 uv run python cli.py report generate --window-days 7 --judge-endpoint my-judge
 
 # Also write a standalone HTML file (publishable anywhere)
@@ -168,7 +182,8 @@ Base path: `/api`
 | `GET` | `/api/workloads` | List workload profiles (built-in + custom) |
 | `POST` | `/api/workloads` | Create a custom workload (`name`, `prompt`, `category`) |
 | `GET` | `/api/conformance/suites` | List built-in conformance suites |
-| `POST` | `/api/run-benchmark` | Run a benchmark (`endpoint_name`/`endpoints`, `workload`/`prompt`/`suite`, `num_requests`, `concurrency`, `temperature`, `max_tokens`) |
+| `POST` | `/api/run-benchmark` | Run a benchmark (`endpoint_name`/`endpoints`, `workload`/`prompt`/`suite`, `num_requests`, `concurrency`, `temperature`, `max_tokens`, `warmup`, `slo_ttft_ms`/`slo_itl_ms` or `slo`) |
+| `POST` | `/api/run-sweep` | Concurrency sweep (`endpoint_name`, `levels`, `num_requests`, `warmup`, `slo`) — runs each level as its own stored run, returns saturation analysis |
 | `GET` | `/api/runs` | List runs (`?endpoint_name=`, `?workload=`, `?limit=`) |
 | `GET` | `/api/runs/<id>` | One run + its per-request results |
 | `GET` | `/api/results` | List per-request results (`?endpoint_name=`, `?limit=`, paginated) |
@@ -203,12 +218,15 @@ Request:
   "endpoint_name": "local-llama",
   "num_requests": 20,
   "concurrency": 5,
+  "warmup": 2,
+  "slo_ttft_ms": 500,
+  "slo_itl_ms": 50,
   "prompt": "Explain quantum computing in one paragraph."
 }
 ```
 Response: `{ "summaries": [ <BenchmarkResult.summary()> ] }`
 
-Each summary includes `endpoint_name`, `model_name`, `num_requests`, `concurrency`, `successful_requests`, `failed_requests`, `success_rate`, `ttft_ms` / `latency_ms` / `tokens_per_second` stats (`min`, `max`, `mean`, `p50`, `p95`, `p99`), and token totals.
+Each summary includes `endpoint_name`, `model_name`, `num_requests`, `concurrency`, `successful_requests`, `failed_requests`, `success_rate`, `ttft_ms` / `latency_ms` / `tokens_per_second` stats (`min`, `max`, `mean`, `p50`, `p95`, `p99`), token totals, `outcomes` (per-category request counts), `good_request_fraction`, and — when SLOs are configured — a `slo` block with `slo_attainment`, `slo_meeting_requests`, and `goodput`.
 
 **List results** — `GET /api/results?endpoint_name=&limit=`
 
@@ -216,7 +234,7 @@ Response: `{ "results": [ { id, endpoint_name, ttft_ms, latency_ms, tokens_gener
 
 ## Workloads
 
-Workloads describe *types* of inference work. Eight are built in (seeded automatically):
+Workloads describe *types* of inference work. Ten are built in (seeded automatically):
 
 | Workload | Category | Profile |
 |----------|----------|---------|
@@ -228,6 +246,8 @@ Workloads describe *types* of inference work. Eight are built in (seeded automat
 | `reasoning-math` | reasoning | Multi-step word problem |
 | `summarize` | summarization | Long input → 3 bullets — prefill-heavy |
 | `extract-json` | structured | Strict JSON extraction |
+| `long-context` | context | ~10k-token input / ~256-token output — prefill at production-like context sizes |
+| `shared-prefix` | context | ~2.4k-token shared prefix (identical across requests) + short question — prefix-cache behaviour after warmup |
 
 Different workloads stress different parts of the stack: decode-heavy workloads measure
 generation throughput (memory-bandwidth bound), while `summarize` stresses prefill
@@ -283,11 +303,13 @@ Available check kinds for custom validation: `json_valid`, `json_schema`,
 ## Reports
 
 Reports aggregate stored runs over a window and pick deterministic leaders:
-**fastest decode**, **lowest TTFT**, **most reliable**, **best for code**, and
-**highest aggregate throughput** — plus an optional **LLM judge** ranking: every
-tested endpoint is probed with a shared creative prompt, and a configured judge
-endpoint scores the responses (the "most intelligent" ranking). Judge scores are
-one-sample evaluations — indicative, not authoritative.
+**fastest decode**, **lowest TTFT**, **most reliable**, **best for code**,
+**highest aggregate throughput**, **best conformance**, and **best goodput**
+(when SLOs were configured). An optional **LLM judge** layer probes every
+tested endpoint with a shared prompt and scores the responses — but only as a
+**qualitative spot-check**: single-sample judge scores carry position and
+verbosity biases and are *not* an "intelligence ranking". For defensible
+quality claims, rely on the verifiable conformance suites above.
 
 Generate from the web UI (`/reports`), the API, or the CLI:
 
@@ -318,6 +340,9 @@ Requests are sent as OpenAI-compatible **chat completions** (`messages` payload,
 - **Prefill tok/s** — `input_tokens / ttft`. Prompt-processing speed (compute bound; includes network round trip).
 - **Aggregate tok/s** — total output tokens across the run divided by wall time: system throughput under the configured concurrency.
 - **Tokens per second (e2e)** — `tokens_generated / (latency_ms / 1000)` for reference.
+- **Goodput (req/s)** — requests per wall-second that met the configured TTFT and ITL SLOs, plus `slo_attainment` (fraction meeting them). High throughput ≠ high goodput: a shedding or overloaded backend can peak on tok/s while violating latency targets. ITL SLO is checked per request against its p95 ITL (robust to single spikes; single-token requests pass).
+- **Outcome classification** — every request is classified `success` / `truncated` (`finish_reason=length`) / `timeout` / `http_error` / `client_error` / `empty_stream` / `unexpected_error`. `good_request_fraction` counts success + truncated over *all* requests (errors stay in the denominator — a shedding backend must score poorly).
+- **Warmup** — N requests (default 2) are sent before the profiling window and excluded from every metric, so cold-start and cache-priming effects don't pollute measurements.
 
 Token counts prefer the server-reported `usage` object (`prompt_tokens` / `completion_tokens`); when a server omits it, output tokens fall back to a whitespace-split estimate of the streamed content. A 200 response with no content is recorded as a failure ("No content received in stream"). Servers that ignore `stream: true` and return a plain JSON body are also handled.
 
@@ -325,9 +350,11 @@ Requests are sent concurrently up to the configured concurrency limit. **Retries
 
 Percentiles (P50/P95/P99) use NumPy linear interpolation. Requests with missing TTFT/latency are excluded from those metrics.
 
+**Concurrency sweeps** (`/api/run-sweep`, `cli.py sweep`) repeat the same workload at ascending concurrency levels, each as an independent warm run, and report where throughput stops scaling (relative gain per level below threshold) plus the best goodput operating point under SLOs. This is the "max useful throughput" view: the operating point an endpoint can actually sustain, not its peak.
+
 ## Development
 
-Run the test suite (52 tests, all must pass):
+Run the test suite (132 tests, all must pass):
 
 ```bash
 uv run pytest
@@ -370,6 +397,7 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with
 | `tests/test_workloads_runs.py` | 20 | Workload CRUD/seeding, run lifecycle, runs API, derived hardware metrics |
 | `tests/test_report.py` | 12 | Report aggregation, leaders, judge, HTML rendering, full pipeline against a local server |
 | `tests/test_conformance.py` | 25 | Check validators, suite application, suite runs end-to-end against a local server |
+| `tests/test_metrics.py` | 23 | Outcome classification, goodput/SLO math, saturation detection, warmup exclusion, sweep API, context workloads |
 
 Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 
@@ -377,26 +405,35 @@ Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 
 ```
 inference-benchmark/
-├── app.py              # Flask app + REST API routes
-├── benchmark.py        # BenchmarkEngine + BenchmarkResult
-├── cli.py              # Click CLI (run, list-results, export)
+├── app.py              # Flask app + REST API routes (runs, sweeps, reports)
+├── benchmark.py        # BenchmarkEngine, BenchmarkResult, sweep + saturation analysis
+├── conformance.py      # Conformance suites + deterministic check validators
+├── report.py           # Report aggregation, leaders, LLM judge spot-check, HTML
+├── workloads.py        # Built-in workload profiles (10)
+├── cli.py              # Click CLI (run, sweep, workloads, suites, report, export)
 ├── database.py         # SQLAlchemy db + create_app factory
-├── models.py           # Endpoint + Result ORM models
+├── models.py           # Endpoint, Result, Workload, BenchmarkRun, Report
 ├── main.py             # Dev server entrypoint
 ├── pyproject.toml      # Project config + dependencies
 ├── uv.lock             # Locked dependency versions
 ├── static/             # CSS + JS assets
 │   ├── style.css
-│   └── charts.js
+│   ├── index.js        # Console (run, sweep, conformance)
+│   ├── results.js      # Run history + detail + comparison
+│   └── reports.js      # Report browser
 ├── templates/
-│   ├── index.html      # Configuration page
-│   └── results.html    # Results dashboard
+│   ├── index.html      # Console page
+│   ├── results.html    # Results dashboard
+│   └── reports.html    # Report page
 └── tests/
-    ├── __init__.py
-    ├── conftest.py          # Shared fixtures (in-memory SQLite)
-    ├── test_benchmark.py    # 14 unit tests (engine + summary)
-    ├── test_api.py          # 23 integration tests (real Flask app)
-    └── test_database.py     # 11 tests (models, factory, relationships)
+    ├── conftest.py     # Shared fixtures (in-memory SQLite)
+    ├── test_benchmark.py      # Engine + summary unit/integration tests
+    ├── test_api.py            # API integration tests (real Flask app)
+    ├── test_database.py       # Models, factory, relationships
+    ├── test_workloads_runs.py # Workload CRUD/seeding, run lifecycle
+    ├── test_report.py         # Report pipeline against a local server
+    ├── test_conformance.py    # Validators + suite runs end-to-end
+    └── test_metrics.py        # Goodput/SLO, outcomes, warmup, sweeps
 ```
 
 ## Troubleshooting

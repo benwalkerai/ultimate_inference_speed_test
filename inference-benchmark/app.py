@@ -23,6 +23,7 @@ import json
 import re
 import time
 from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import urlparse
 
 from flask import Flask, Response, current_app, jsonify, render_template, request
@@ -32,7 +33,7 @@ from flask_limiter.util import get_remote_address
 from flask_talisman import Talisman
 from flask_wtf.csrf import CSRFProtect
 
-from benchmark import BenchmarkEngine
+from benchmark import BenchmarkEngine, BenchmarkResult
 from conformance import get_suite, public_suites
 from database import create_app, db
 from models import BenchmarkRun, Endpoint, Report, Result, Workload
@@ -199,6 +200,91 @@ def create_endpoint() -> tuple[Response, int] | Response:
     return jsonify(endpoint.to_dict()), 201
 
 
+def _parse_slo(data: dict) -> dict[str, float] | None:
+    """Extract an SLO config from run-benchmark/sweep request data."""
+    slo_ttft = data.get("slo_ttft_ms")
+    slo_itl = data.get("slo_itl_ms")
+    nested = data.get("slo")
+    if isinstance(nested, dict):
+        if slo_ttft is None:
+            slo_ttft = nested.get("ttft_ms")
+        if slo_itl is None:
+            slo_itl = nested.get("itl_ms")
+    if slo_ttft is None and slo_itl is None:
+        return None
+    slo: dict[str, float] = {}
+    if slo_ttft is not None:
+        slo["ttft_ms"] = float(slo_ttft)
+    if slo_itl is not None:
+        slo["itl_ms"] = float(slo_itl)
+    return slo
+
+
+def _resolve_run_context(data: dict) -> tuple[dict[str, Any] | None, tuple[Response, int] | None]:
+    """Resolve workload/suite/prompt/tools for a benchmark request.
+
+    Returns ``(context, error)``; exactly one is None. Context keys:
+    ``prompt``, ``tools``, ``tool_choice``, ``workload``, ``suite``.
+    """
+    suite: dict | None = None
+    suite_name = data.get("suite")
+    if suite_name:
+        suite = get_suite(str(suite_name))
+        if suite is None:
+            return None, (jsonify({"error": f"unknown conformance suite '{suite_name}'"}), 404)
+
+    workload: Workload | None = None
+    workload_name = data.get("workload")
+    if workload_name and not suite:
+        workload = Workload.query.filter_by(name=workload_name).first()
+        if workload is None:
+            return None, (jsonify({"error": f"workload '{workload_name}' not found"}), 404)
+
+    if suite:
+        prompt: str = suite["prompt"]
+        tools = suite.get("tools")
+        tool_choice = suite.get("tool_choice")
+    else:
+        prompt = sanitize_prompt(data.get("prompt")) or ""
+        if not prompt:
+            prompt = workload.prompt if workload else "Explain quantum computing in one paragraph."
+        tools = None
+        tool_choice = None
+
+    return {
+        "prompt": prompt,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "workload": workload,
+        "suite": suite,
+    }, None
+
+
+def _save_run_results(endpoint: Endpoint, run: BenchmarkRun, result: BenchmarkResult, conformance_out: dict | None) -> None:
+    """Persist one Result row per request of ``result`` under ``run``."""
+    for i in range(result.num_requests):
+        conf_passed = None
+        conf_detail = None
+        if conformance_out is not None and i < len(conformance_out["per_request"]):
+            conf_passed = conformance_out["per_request"][i]
+            conf_detail = json.dumps(conformance_out["per_request_detail"][i])
+        row = Result(
+            endpoint_id=endpoint.id,
+            run_id=run.id,
+            ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
+            latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
+            tokens_generated=result.tokens_generated[i] if i < len(result.tokens_generated) else None,
+            input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
+            output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
+            success=result.success[i] if i < len(result.success) else False,
+            error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
+            conformance_passed=conf_passed,
+            conformance_detail=conf_detail,
+            outcome=result.outcomes[i] if i < len(result.outcomes) else None,
+        )
+        db.session.add(row)
+
+
 @app.post("/api/run-benchmark")
 @csrf.exempt
 @limiter.limit("20 per minute")
@@ -214,6 +300,8 @@ def run_benchmark() -> tuple[Response, int]:
     concurrency = int(data.get("concurrency", 5))
     temperature = data.get("temperature")
     max_tokens = data.get("max_tokens")
+    warmup = max(0, min(int(data.get("warmup", 2)), 50))
+    slo = _parse_slo(data)
     if temperature is not None:
         temperature = float(temperature)
     if max_tokens is not None:
@@ -228,28 +316,14 @@ def run_benchmark() -> tuple[Response, int]:
     if not endpoints_in:
         return jsonify({"error": "endpoint_name or endpoints is required"}), 400
 
-    # Resolve the workload (if any) to get prompt + metadata. A conformance
-    # suite replaces both: it carries its own prompt, tools, and checks.
-    workload: Workload | None = None
-    suite: dict | None = None
-    suite_name = data.get("suite")
-    if suite_name:
-        suite = get_suite(str(suite_name))
-        if suite is None:
-            return jsonify({"error": f"unknown conformance suite '{suite_name}'"}), 404
-
-    workload_name = data.get("workload")
-    if workload_name and not suite:
-        workload = Workload.query.filter_by(name=workload_name).first()
-        if workload is None:
-            return jsonify({"error": f"workload '{workload_name}' not found"}), 404
-
-    if suite:
-        prompt = suite["prompt"]
-    else:
-        prompt = sanitize_prompt(data.get("prompt"))
-        if not prompt:
-            prompt = workload.prompt if workload else "Explain quantum computing in one paragraph."
+    # Resolve workload/suite/prompt/tools (a suite replaces workload + prompt).
+    context, error = _resolve_run_context(data)
+    if error is not None:
+        return error
+    assert context is not None
+    workload = context["workload"]
+    suite = context["suite"]
+    prompt = context["prompt"]
 
     num_requests = max(1, min(num_requests, 100))
     concurrency = max(1, min(concurrency, 20))
@@ -294,8 +368,10 @@ def run_benchmark() -> tuple[Response, int]:
                 concurrency=concurrency,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                tools=suite.get("tools") if suite else None,
-                tool_choice=suite.get("tool_choice") if suite else None,
+                tools=context["tools"],
+                tool_choice=context["tool_choice"],
+                warmup=warmup,
+                slo=slo,
             )
 
             # Optional conformance validation of the responses.
@@ -318,27 +394,7 @@ def run_benchmark() -> tuple[Response, int]:
                     "by_check": conformance_out["by_check"],
                 }
 
-            # Persist each request as a Result row belonging to this run
-            for i in range(result.num_requests):
-                conf_passed = None
-                conf_detail = None
-                if conformance_out is not None and i < len(conformance_out["per_request"]):
-                    conf_passed = conformance_out["per_request"][i]
-                    conf_detail = json.dumps(conformance_out["per_request_detail"][i])
-                row = Result(
-                    endpoint_id=endpoint.id,
-                    run_id=run.id,
-                    ttft_ms=result.ttft_ms[i] if i < len(result.ttft_ms) else None,
-                    latency_ms=result.latency_ms[i] if i < len(result.latency_ms) else None,
-                    tokens_generated=result.tokens_generated[i] if i < len(result.tokens_generated) else None,
-                    input_tokens=result.input_tokens[i] if i < len(result.input_tokens) else None,
-                    output_tokens=result.output_tokens[i] if i < len(result.output_tokens) else None,
-                    success=result.success[i] if i < len(result.success) else False,
-                    error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
-                    conformance_passed=conf_passed,
-                    conformance_detail=conf_detail,
-                )
-                db.session.add(row)
+            _save_run_results(endpoint, run, result, conformance_out)
 
             summary = result.summary()
             summary["workload"] = workload.name if workload else None
@@ -361,6 +417,107 @@ def run_benchmark() -> tuple[Response, int]:
 
     cache_clear()
     return jsonify({"summaries": summaries, "run_ids": run_ids}), 200
+
+
+@app.post("/api/run-sweep")
+@csrf.exempt
+@limiter.limit("10 per minute")
+def run_sweep_route() -> tuple[Response, int] | Response:
+    """Concurrency sweep: run the workload at ascending levels + saturation analysis.
+
+    Each level is stored as its own BenchmarkRun (concurrency = level), so
+    sweep results remain comparable in the run history.
+    """
+    data = request.get_json(force=True) or {}
+    num_requests = max(1, min(int(data.get("num_requests", data.get("requests", 10))), 100))
+    warmup = max(0, min(int(data.get("warmup", 2)), 50))
+    temperature = data.get("temperature")
+    max_tokens = data.get("max_tokens")
+    slo = _parse_slo(data)
+    if temperature is not None:
+        temperature = float(temperature)
+    if max_tokens is not None:
+        max_tokens = int(max_tokens)
+
+    raw_levels = data.get("levels")
+    if raw_levels is None:
+        raw_levels = [1, 2, 4, 8]
+    if not isinstance(raw_levels, list) or not raw_levels:
+        return jsonify({"error": "levels must be a non-empty list"}), 400
+    try:
+        levels = sorted({max(1, min(int(lvl), 64)) for lvl in raw_levels})
+    except (TypeError, ValueError):
+        return jsonify({"error": "levels must be integers"}), 400
+    if len(levels) > 8:
+        return jsonify({"error": "at most 8 sweep levels"}), 400
+
+    context, error = _resolve_run_context(data)
+    if error is not None:
+        return error
+    assert context is not None
+
+    endpoint_name = data.get("endpoint_name")
+    if not endpoint_name:
+        return jsonify({"error": "endpoint_name is required"}), 400
+    endpoint = Endpoint.query.filter_by(name=endpoint_name, is_active=True).first()
+    if not endpoint:
+        return jsonify({"error": f"endpoint '{endpoint_name}' not found or inactive"}), 404
+
+    from benchmark import run_sweep
+
+    try:
+        sweep = run_sweep(
+            engine,
+            endpoint.name,
+            endpoint.url,
+            endpoint.model_name,
+            context["prompt"],
+            levels,
+            num_requests=num_requests,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            warmup=warmup,
+            slo=slo,
+            tools=context["tools"],
+            tool_choice=context["tool_choice"],
+        )
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"sweep failed: {exc}"}), 500
+
+    # Persist every level as its own run (summary + per-request rows).
+    run_ids = []
+    for level in sweep["levels"]:
+        run = BenchmarkRun(
+            endpoint_id=endpoint.id,
+            workload_id=context["workload"].id if context["workload"] else None,
+            num_requests=num_requests,
+            concurrency=level["concurrency"],
+            temperature=temperature,
+            max_tokens=max_tokens,
+            summary=level["summary"],
+            finished_at=datetime.now(timezone.utc),
+        )
+        db.session.add(run)
+        db.session.commit()
+        _save_run_results(endpoint, run, level["result"], None)
+        db.session.commit()
+        run_ids.append(run.id)
+
+    cache_clear()
+    payload = {
+        "endpoint": endpoint.name,
+        "levels": [
+            {
+                "concurrency": lvl["concurrency"],
+                "run_id": rid,
+                "summary": lvl["summary"],
+            }
+            for lvl, rid in zip(sweep["levels"], run_ids, strict=True)
+        ],
+        "saturation": sweep["saturation"],
+        "best_goodput_concurrency": sweep["best_goodput_concurrency"],
+    }
+    return jsonify(payload), 200
 
 
 @app.get("/api/workloads")

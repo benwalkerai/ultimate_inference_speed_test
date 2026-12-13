@@ -16,7 +16,59 @@ for normalising cross-workload comparisons; it is not enforced.
 
 from __future__ import annotations
 
-CATEGORIES = ("chat", "prose", "code", "reasoning", "summarization", "structured")
+CATEGORIES = ("chat", "prose", "code", "reasoning", "summarization", "structured", "context")
+
+
+def _long_context_prompt() -> str:
+    """~10k-token input: repeated reference sections + a short-answer question.
+
+    Production traffic is prompt-dominated; this profile measures prefill
+    throughput and TTFT at realistic context sizes (8k-32k in / ~256 out).
+    """
+    filler = (
+        "Section notes: The inference serving stack comprises a model runtime, a "
+        "request scheduler, a key-value cache manager, and a streaming response "
+        "layer. Each component contributes measurable latency and throughput "
+        "characteristics under concurrent load, and their interaction determines "
+        "the operating point an endpoint can sustain. Operators track time to "
+        "first token for interactive sessions and inter-token latency for "
+        "streaming smoothness, while batch schedulers trade those against "
+        "aggregate throughput. Prefix caching changes the economics of repeated "
+        "contexts: a warm cache converts prefill work into a cache lookup. "
+    )
+    body = filler * 250  # ~7.5k words ≈ 10k tokens
+    return (
+        "You are given a technical reference document. Read it carefully.\n\n"
+        f"{body}\n\n"
+        "Question: In at most two sentences, list the four components of the "
+        "inference serving stack named in the document."
+    )
+
+
+# Sonnet-style shared prefix: identical across requests within a run, so after
+# the first request the serving stack's prefix/KV cache can serve the bulk of
+# the prefill. Profiling-window TTFT here reflects cache-warm behaviour.
+_SHARED_PREFIX = (
+    "Reference document (shared across all requests): Distributed inference "
+    "systems schedule requests across accelerators using continuous batching. "
+    "A scheduler maintains a waiting queue and a running batch; when a slot "
+    "frees, the highest-priority waiting request joins the running batch "
+    "without waiting for the rest of the batch to finish. Key-value cache "
+    "memory is the dominant constraint on batch size: each token in the "
+    "context consumes cache proportional to the model's layer count and head "
+    "dimension. Prefix caching reuses cache blocks for identical prompt "
+    "prefixes, turning repeated-context prefill into a lookup. Quantisation "
+    "(e.g. INT8, FP8, INT4) reduces cache and weight memory, raising the "
+    "achievable batch size and throughput at some quality cost. Tensor "
+    "parallelism splits a model across accelerators within a node; pipeline "
+    "parallelism splits layers across nodes. Time to first token is dominated "
+    "by prefill compute and queueing; inter-token latency is dominated by "
+    "decode memory bandwidth. Goodput — requests per second meeting latency "
+    "objectives — is the operationally meaningful capacity measure, and can "
+    "differ sharply from raw throughput when the system is pushed past its "
+    "latency knee. "
+) * 12  # ~1.8k words ≈ 2.4k tokens of shared prefix
+
 
 BUILTIN_WORKLOADS: list[dict] = [
     {
@@ -121,6 +173,31 @@ BUILTIN_WORKLOADS: list[dict] = [
             "Respond with only the JSON."
         ),
         "expected_output_tokens": 50,
+    },
+    {
+        "name": "long-context",
+        "category": "context",
+        "description": (
+            "Input-heavy profile (~10k tokens in / ~256 out). Measures prefill "
+            "throughput and TTFT at production-like context sizes."
+        ),
+        "prompt": _long_context_prompt(),
+        "expected_output_tokens": 256,
+    },
+    {
+        "name": "shared-prefix",
+        "category": "context",
+        "description": (
+            "Sonnet-style shared prefix (~2.4k tokens identical across requests) "
+            "with a short question. After warmup, TTFT reflects prefix-cache-hit "
+            "behaviour."
+        ),
+        "prompt": (
+            f"{_SHARED_PREFIX}\n\n"
+            "Question: In one sentence, what does continuous batching allow a "
+            "scheduler to do when a batch slot frees?"
+        ),
+        "expected_output_tokens": 60,
     },
 ]
 

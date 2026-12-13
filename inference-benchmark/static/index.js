@@ -172,6 +172,13 @@ async function runBenchmark() {
     if (temp !== "") payload.temperature = parseFloat(temp);
     if (maxTok !== "") payload.max_tokens = parseInt(maxTok, 10);
 
+    const warmup = $("warmup").value;
+    if (warmup !== "") payload.warmup = parseInt(warmup, 10);
+    const sloTtft = $("sloTtft").value;
+    const sloItl = $("sloItl").value;
+    if (sloTtft !== "") payload.slo_ttft_ms = parseFloat(sloTtft);
+    if (sloItl !== "") payload.slo_itl_ms = parseFloat(sloItl);
+
     if (!payload.endpoints.length) {
         showStatus("Select at least one endpoint", "error");
         return;
@@ -200,6 +207,111 @@ async function runBenchmark() {
 
 function stat(label, value, cls = "") {
     return `<div class="stat"><div class="label">${label}</div><div class="value ${cls}">${value}</div></div>`;
+}
+
+function outcomeSummary(s) {
+    const outcomes = s.outcomes || {};
+    const parts = Object.entries(outcomes).map(([k, v]) => `${k}: ${v}`);
+    return parts.length ? parts.join(" · ") : "";
+}
+
+// ---------------------------------------------------------------- sweep
+
+async function runSweep() {
+    const workloadName = $("workloadSelect").value;
+    const suiteName = $("suiteSelect").value;
+    const levelsRaw = $("sweepLevels").value.trim();
+    const levels = levelsRaw
+        ? levelsRaw.split(",").map((l) => parseInt(l.trim(), 10)).filter((l) => Number.isFinite(l))
+        : [1, 2, 4, 8];
+
+    const endpointNames = [...document.querySelectorAll(".ep-check:checked")].map((c) => c.value);
+    if (!endpointNames.length) {
+        showStatus("Select at least one endpoint", "error");
+        return;
+    }
+
+    const payload = {
+        endpoint_name: endpointNames[0],
+        num_requests: parseInt($("numRequests").value, 10) || 10,
+        levels,
+    };
+    if (suiteName) payload.suite = suiteName;
+    else if (workloadName !== "__custom__") payload.workload = workloadName;
+    else payload.prompt = $("promptBox").value;
+
+    const warmup = $("warmup").value;
+    if (warmup !== "") payload.warmup = parseInt(warmup, 10);
+    const sloTtft = $("sloTtft").value;
+    const sloItl = $("sloItl").value;
+    if (sloTtft !== "") payload.slo_ttft_ms = parseFloat(sloTtft);
+    if (sloItl !== "") payload.slo_itl_ms = parseFloat(sloItl);
+
+    const btn = $("sweepBtn");
+    btn.disabled = true;
+    showStatus(`Sweeping ${levels.length} concurrency levels… (this runs ${levels.length} full benchmarks)`, "info");
+
+    try {
+        const res = await fetch("/api/run-sweep", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Sweep failed");
+        showStatus("Sweep complete", "success");
+        renderSweep(data);
+    } catch (err) {
+        showStatus(`Sweep failed: ${err.message}`, "error");
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+function renderSweep(data) {
+    const container = $("resultsContainer");
+    const sat = data.saturation || {};
+    let banner;
+    if (sat.still_scaling === null || sat.still_scaling === undefined) {
+        banner = `<p class="muted">Not enough levels to analyse saturation.</p>`;
+    } else if (sat.still_scaling) {
+        banner = `<p class="badge">Still scaling at the highest level tested — raise the ceiling to find saturation.</p>`;
+    } else {
+        banner = `<p class="badge good">Saturation detected at concurrency ${sat.saturation_concurrency ?? "—"} (gains below ${(sat.gain_threshold * 100).toFixed(0)}% per level).</p>`;
+    }
+    if (data.best_goodput_concurrency !== null && data.best_goodput_concurrency !== undefined) {
+        banner += `<p class="badge">Best goodput under SLO at concurrency ${data.best_goodput_concurrency}.</p>`;
+    }
+
+    const rows = (data.levels || [])
+        .map((l) => {
+            const s = l.summary || {};
+            const slo = s.slo || {};
+            const isSat = sat.saturation_concurrency === l.concurrency;
+            return `<tr${isSat ? ' class="highlight-row"' : ""}>
+                <td class="num">${l.concurrency}${isSat ? " ★" : ""}</td>
+                <td class="num">${fmt(s.aggregate_output_tps, 1, " tok/s")}</td>
+                <td class="num">${slo.goodput !== null && slo.goodput !== undefined ? fmt(slo.goodput, 2, " req/s") : "—"}</td>
+                <td class="num">${fmt(s.ttft_ms?.p50, 0, " ms")} / ${fmt(s.ttft_ms?.p95, 0, " ms")} ms</td>
+                <td class="num">${fmt(s.decode_tps?.p50, 1, " tok/s")}</td>
+                <td class="num ${s.success_rate >= 0.99 ? "good" : "bad"}">${((s.success_rate || 0) * 100).toFixed(0)}%</td>
+                <td class="muted small">${esc(outcomeSummary(s))}</td>
+                <td><a href="/results#/run/${l.run_id}" style="color:var(--accent)">run #${l.run_id} →</a></td>
+            </tr>`;
+        })
+        .join("");
+
+    container.innerHTML = `
+        <div class="card result-card">
+            <div class="section-header"><h3>Concurrency sweep — ${esc(data.endpoint)}</h3></div>
+            ${banner}
+            <table>
+                <thead><tr><th class="num">Concurrency</th><th class="num">Aggregate</th>
+                <th class="num">Goodput</th><th class="num">TTFT p50/p95</th><th class="num">Decode p50</th>
+                <th class="num">Success</th><th>Outcomes</th><th></th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>`;
 }
 
 function renderSummaries(summaries, runIds) {
@@ -243,8 +355,11 @@ function renderSummaries(summaries, runIds) {
                 ${stat("Latency p50", fmt(s.latency_ms?.p50, 0, " ms"))}
                 ${stat("Output tokens", s.total_output_tokens ?? "—")}
                 ${stat("Requests", `${s.successful_requests}/${s.num_requests}`)}
+                ${s.slo ? stat("Goodput (SLO)", fmt(s.slo.goodput, 2, " req/s"), "accent") : ""}
+                ${s.slo ? stat("SLO attainment", `${((s.slo.slo_attainment || 0) * 100).toFixed(0)}%`, (s.slo.slo_attainment || 0) >= 0.95 ? "good" : "bad") : ""}
             </div>
             ${confRow}
+            ${outcomeSummary(s) ? `<p class="muted small" style="margin-top:8px">Outcomes: ${esc(outcomeSummary(s))} · good requests ${((s.good_request_fraction || 0) * 100).toFixed(0)}%${s.warmup_requests ? ` · warmup ${s.warmup_requests}` : ""}</p>` : ""}
             <p class="muted small" style="margin-top:12px">
                 Wall time ${fmt(s.wall_time_s, 1, " s")} · concurrency ${s.concurrency}
                 ${runId ? ` · <a href="/results#/run/${runId}" style="color:var(--accent)">full run details →</a>` : ""}

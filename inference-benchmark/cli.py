@@ -155,6 +155,7 @@ def _persist_result(
             error_message=result.per_request_errors[i] if i < len(result.per_request_errors) else None,
             conformance_passed=conf_passed,
             conformance_detail=conf_detail,
+            outcome=result.outcomes[i] if i < len(result.outcomes) else None,
         )
         db.session.add(row)
     db.session.commit()
@@ -215,6 +216,14 @@ def cli(ctx: click.Context, config: str | None) -> None:
 @click.option("--concurrency", default=5, type=int, help="Max concurrent requests.")
 @click.option("--temperature", default=None, type=float, help="Sampling temperature.")
 @click.option("--max-tokens", default=None, type=int, help="Cap on generated tokens.")
+@click.option(
+    "--warmup",
+    default=2,
+    type=int,
+    help="Requests excluded from metrics, sent before profiling (default 2; 0 disables).",
+)
+@click.option("--slo-ttft-ms", default=None, type=float, help="TTFT SLO (ms) for goodput.")
+@click.option("--slo-itl-ms", default=None, type=float, help="Inter-token latency SLO (ms) for goodput.")
 @click.pass_context
 def run(
     ctx: click.Context,
@@ -228,6 +237,9 @@ def run(
     concurrency: int,
     temperature: float | None,
     max_tokens: int | None,
+    warmup: int,
+    slo_ttft_ms: float | None,
+    slo_itl_ms: float | None,
 ) -> None:
     """Run a benchmark and persist results to the database."""
     cfg = ctx.obj.get("config", {})
@@ -277,6 +289,13 @@ def run(
     )
 
     engine = BenchmarkEngine()
+    slo = None
+    if slo_ttft_ms is not None or slo_itl_ms is not None:
+        slo = {}
+        if slo_ttft_ms is not None:
+            slo["ttft_ms"] = slo_ttft_ms
+        if slo_itl_ms is not None:
+            slo["itl_ms"] = slo_itl_ms
     result = engine.run_sync(
         endpoint_name=target.name,
         endpoint_url=target.url,
@@ -288,6 +307,8 @@ def run(
         max_tokens=max_tokens,
         tools=suite_spec.get("tools") if suite_spec else None,
         tool_choice=suite_spec.get("tool_choice") if suite_spec else None,
+        warmup=warmup,
+        slo=slo,
     )
 
     conformance_out = None
@@ -311,6 +332,17 @@ def run(
     summary["workload"] = workload
     click.echo("\nBenchmark complete.")
     click.echo(_format_summary(summary))
+    outcomes = summary.get("outcomes") or {}
+    if outcomes:
+        click.echo(f"Outcomes: {outcomes}  (good requests: {summary.get('good_request_fraction', 0) * 100:.0f}%)")
+    slo_block = summary.get("slo")
+    if slo_block:
+        goodput = slo_block.get("goodput")
+        click.echo(
+            f"Goodput (SLO {slo_block['configured']}): {slo_block['slo_meeting_requests']}/{summary['num_requests']} "
+            f"meet SLO ({slo_block['slo_attainment'] * 100:.0f}%) · "
+            f"{goodput:.2f} req/s" if goodput is not None else "no goodput"
+        )
     if conformance_out:
         pct = conformance_out["score"] * 100
         click.echo(
@@ -319,6 +351,139 @@ def run(
         )
         for check_name, counts in conformance_out["by_check"].items():
             click.echo(f"  {check_name}: {counts['passed']}/{counts['total']}")
+
+
+@cli.command()
+@click.option("--endpoint", default=None, help="Name of a configured endpoint.")
+@click.option("--url", default=None, help="Endpoint URL (ad-hoc).")
+@click.option("--model", default=None, help="Model name (ad-hoc).")
+@click.option("--workload", default=None, help="Workload profile name (provides the prompt).")
+@click.option("--prompt", default=None, help="Prompt to send (overrides --workload).")
+@click.option(
+    "--levels",
+    default="1,2,4,8",
+    help="Comma-separated concurrency levels (default 1,2,4,8; max 8 levels).",
+)
+@click.option("--num-requests", default=10, type=int, help="Requests per level.")
+@click.option("--warmup", default=2, type=int, help="Warmup requests per level (excluded).")
+@click.option("--slo-ttft-ms", default=None, type=float, help="TTFT SLO (ms) for goodput.")
+@click.option("--slo-itl-ms", default=None, type=float, help="ITL SLO (ms) for goodput.")
+@click.pass_context
+def sweep(
+    ctx: click.Context,
+    endpoint: str | None,
+    url: str | None,
+    model: str | None,
+    workload: str | None,
+    prompt: str | None,
+    levels: str,
+    num_requests: int,
+    warmup: int,
+    slo_ttft_ms: float | None,
+    slo_itl_ms: float | None,
+) -> None:
+    """Concurrency sweep: find where throughput saturates for this workload."""
+    from benchmark import run_sweep
+
+    cfg = ctx.obj.get("config", {})
+    endpoint = endpoint or cfg.get("endpoint")
+    url = url or cfg.get("url")
+    model = model or cfg.get("model")
+    workload = workload or cfg.get("workload")
+
+    _get_app()
+    target = _ensure_endpoint(name=endpoint, url=url, model=model)
+    if target is None:
+        sys.exit(1)
+
+    if prompt is None:
+        prompt = cfg.get("prompt")
+    if prompt is None and workload:
+        from models import Workload
+
+        wl = Workload.query.filter_by(name=workload).first()
+        if wl is None:
+            click.echo(f"Workload '{workload}' not found in database.", err=True)
+            sys.exit(1)
+        prompt = wl.prompt
+    if prompt is None:
+        prompt = "Explain quantum computing in simple terms."
+
+    try:
+        level_list = sorted({max(1, int(part)) for part in levels.split(",") if part.strip()})
+    except ValueError:
+        click.echo("--levels must be comma-separated integers, e.g. 1,2,4,8", err=True)
+        sys.exit(1)
+    if not level_list or len(level_list) > 8:
+        click.echo("Provide 1-8 concurrency levels.", err=True)
+        sys.exit(1)
+
+    slo = None
+    if slo_ttft_ms is not None or slo_itl_ms is not None:
+        slo = {}
+        if slo_ttft_ms is not None:
+            slo["ttft_ms"] = slo_ttft_ms
+        if slo_itl_ms is not None:
+            slo["itl_ms"] = slo_itl_ms
+
+    click.echo(
+        f"Sweeping '{target.name}' ({target.url}) model={target.model_name} "
+        f"levels={level_list} requests/level={num_requests} warmup={warmup} ..."
+    )
+
+    engine = BenchmarkEngine()
+    result = run_sweep(
+        engine,
+        target.name,
+        target.url,
+        target.model_name,
+        prompt,
+        level_list,
+        num_requests=num_requests,
+        warmup=warmup,
+        slo=slo,
+    )
+
+    click.echo("\n%-12s %-14s %-14s %-12s %-12s" % ("Concurrency", "Agg tok/s", "Goodput req/s", "TTFT p50", "Success"))
+    click.echo("-" * 70)
+    for level in result["levels"]:
+        s = level["summary"]
+        slo_block = s.get("slo") or {}
+        goodput = f"{slo_block['goodput']:.2f}" if slo_block.get("goodput") is not None else "—"
+        click.echo(
+            "%-12s %-14s %-14s %-12s %-12s"
+            % (
+                level["concurrency"],
+                f"{s.get('aggregate_output_tps') or 0:.1f}",
+                goodput,
+                f"{(s.get('ttft_ms') or {}).get('p50') or 0:.0f} ms",
+                f"{(s.get('success_rate') or 0) * 100:.0f}%",
+            )
+        )
+
+    saturation = result["saturation"]
+    click.echo("")
+    if saturation.get("still_scaling") is None:
+        click.echo("Not enough levels to analyse saturation.")
+    elif saturation.get("still_scaling"):
+        click.echo(
+            f"Still scaling at the highest level tested ({level_list[-1]}) — "
+            "raise the sweep ceiling to find saturation."
+        )
+    else:
+        click.echo(
+            f"Saturation detected at concurrency {saturation.get('saturation_concurrency')} "
+            f"(throughput gains below {saturation['gain_threshold'] * 100:.0f}% per level)."
+        )
+    if result.get("best_goodput_concurrency") is not None:
+        click.echo(
+            f"Best goodput under SLO at concurrency {result['best_goodput_concurrency']}."
+        )
+
+    # Persist each level as its own run for history.
+    for level in result["levels"]:
+        _persist_result(target, level["result"], workload_name=workload)
+    click.echo(f"Stored {len(result['levels'])} level runs.")
 
 
 @cli.command()

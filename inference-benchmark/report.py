@@ -4,14 +4,16 @@ A report answers "which endpoint/model performed best, for what kind of
 work, on this hardware?" over a time window:
 
 1. **Deterministic layer** — aggregates stored :class:`BenchmarkRun`
-   summaries per endpoint and workload, then picks leaders:
-   fastest decode, lowest TTFT, most reliable, best for code, highest
-   aggregate throughput.
+    summaries per endpoint and workload, then picks leaders:
+    fastest decode, lowest TTFT, most reliable, best for code, highest
+    aggregate throughput, best goodput under SLO (when SLOs were configured).
 2. **LLM judge layer (optional)** — sends a fixed probe prompt to every
-   tested endpoint, collects sample outputs, and asks a configured judge
-   endpoint to rate them. Used for the "most intelligent / best writing"
-   ranking. Skipped gracefully when no judge is configured or the call
-   fails.
+    tested endpoint, collects sample outputs, and asks a configured judge
+    endpoint to rate them. This is a **qualitative spot-check**, NOT an
+    intelligence ranking: single-sample judge scores are not a recognised
+    basis for "most intelligent" claims (judge-human agreement reflects
+    surface preferences; position/verbosity biases are documented). Skipped
+    gracefully when no judge is configured or the call fails.
 
 The rendered report is a self-contained HTML page (inline CSS + Chart.js
 from CDN) stored in the database and viewable at ``/reports/<id>``.
@@ -86,6 +88,9 @@ def collect_stats(window_days: int = 7) -> dict[str, Any]:
                 "run_id": run.id,
                 "conformance": conformance,
                 "conf_score": (conformance or {}).get("score"),
+                "goodput": (summary.get("slo") or {}).get("goodput"),
+                "good_request_fraction": summary.get("good_request_fraction"),
+                "outcomes": summary.get("outcomes"),
             }
 
     return {
@@ -135,6 +140,13 @@ def compute_leaders(stats: dict[str, Any]) -> dict[str, Any]:
     leaders["best_conformance"] = (
         max(conf_pairs, key=lambda p: (p["conf_score"], p.get("success_rate") or 0), default=None)
         if conf_pairs
+        else None
+    )
+
+    goodput_pairs = [p for p in pairs if p.get("goodput") is not None]
+    leaders["best_goodput"] = (
+        max(goodput_pairs, key=lambda p: (p["goodput"], p.get("success_rate") or 0), default=None)
+        if goodput_pairs
         else None
     )
 
@@ -301,6 +313,7 @@ def render_report_html(
             _leader_card("Best for code", leaders.get("best_for_code"), "decode_p50", " tok/s"),
             _leader_card("Highest throughput", leaders.get("highest_throughput"), "aggregate_tps", " tok/s"),
             _leader_card("Best conformance", leaders.get("best_conformance"), "conf_score", pct=True),
+            _leader_card("Best goodput (SLO)", leaders.get("best_goodput"), "goodput", " req/s"),
         ]
     )
 
@@ -318,21 +331,23 @@ def render_report_html(
                 f"<td class='num'>{_fmt(m.get('decode_p50'))}</td>"
                 f"<td class='num'>{_fmt(m.get('prefill_p50'), '', 0)}</td>"
                 f"<td class='num'>{_fmt(m.get('aggregate_tps'))}</td>"
+                f"<td class='num'>{_fmt(m.get('goodput'), '', 2) if m.get('goodput') is not None else '—'}</td>"
                 f"<td class='num'>{m.get('requests') or '—'}</td></tr>"
             )
     table_html = (
         "<table><thead><tr><th>Endpoint</th><th>Model</th><th>Workload</th><th>Category</th>"
         "<th class='num'>Success</th><th class='num'>TTFT p50 (ms)</th><th class='num'>Decode (tok/s)</th>"
-        "<th class='num'>Prefill (tok/s)</th><th class='num'>Aggregate (tok/s)</th><th class='num'>Reqs</th>"
+        "<th class='num'>Prefill (tok/s)</th><th class='num'>Aggregate (tok/s)</th>"
+        "<th class='num'>Goodput (req/s)</th><th class='num'>Reqs</th>"
         "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
         if rows
         else "<p class='muted'>No benchmark runs in this window.</p>"
     )
 
-    # Judge section
+    # Judge section (qualitative spot-check, not an intelligence ranking)
     if judge is None:
         judge_html = (
-            "<p class='muted'>No LLM judge configured — intelligence ranking skipped. "
+            "<p class='muted'>No LLM judge configured — quality spot-check skipped. "
             "Generate with <code>--judge-endpoint &lt;name&gt;</code> to enable it.</p>"
         )
     elif judge.get("error"):
@@ -395,14 +410,18 @@ generated {generated_str} UTC</p>
 <div class="card"><div class="chart-box"><canvas id="decodeChart"></canvas></div></div>
 <div class="card"><div class="chart-box"><canvas id="ttftChart"></canvas></div></div>
 
-<h2>Intelligence ranking (LLM judge)</h2>
-<div class="card">{judge_html}</div>
+<h2>Quality spot-check (LLM judge)</h2>
+<div class="card"><p class="muted small" style="margin-top:0">Qualitative single-sample comparison —
+<strong>not</strong> an intelligence ranking. Judge scores carry position/verbosity biases and should not be
+published as "best model" claims; for defensible quality claims use verifiable benchmarks (code/JSON conformance
+suites above) or multi-sample arenas.</p>{judge_html}</div>
 
 <footer>
 Generated deterministically from stored benchmark runs. Decode rate = output tokens /
 (time to last token − TTFT); prefill rate = input tokens / TTFT; aggregate throughput =
-total output tokens / wall time. TTFT includes network round trip. Judge scores are
-one-sample LLM evaluations — treat as indicative, not authoritative.
+total output tokens / wall time; goodput = requests per second meeting the configured
+TTFT/ITL SLOs. TTFT includes network round trip. Judge scores are one-sample LLM
+evaluations — qualitative spot-checks only.
 </footer>
 </div>
 <script>

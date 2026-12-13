@@ -25,6 +25,26 @@ import aiohttp
 import numpy as np
 
 
+def classify_outcome(error: str | None, finish_reason: str | None) -> str:
+    """Classify one request's ending for outcome accounting.
+
+    Categories (AIPerf-style, errors stay visible in the denominator):
+    ``success``, ``truncated`` (completed but hit max_tokens), ``timeout``,
+    ``http_error``, ``client_error``, ``empty_stream``, ``unexpected_error``.
+    """
+    if error is None:
+        return "truncated" if finish_reason == "length" else "success"
+    if error.startswith("Request timed out"):
+        return "timeout"
+    if error.startswith("HTTP "):
+        return "http_error"
+    if error.startswith("Client error"):
+        return "client_error"
+    if error.startswith("No content"):
+        return "empty_stream"
+    return "unexpected_error"
+
+
 @dataclass
 class BenchmarkResult:
     """Result of a single benchmark run."""
@@ -49,6 +69,13 @@ class BenchmarkResult:
     # Per-request response details (content/tool_calls/finish_reason) for
     # conformance validation; aligned by request index.
     request_details: list[dict[str, Any]] = field(default_factory=list)
+    # Per-request outcome classification (success/timeout/http_error/...)
+    # and per-request ITL samples, aligned by request index.
+    outcomes: list[str] = field(default_factory=list)
+    itl_per_request: list[list[float]] = field(default_factory=list)
+    # SLO config used for goodput ({"ttft_ms": x, "itl_ms": y}) and warmup count.
+    slo: dict[str, float] | None = None
+    warmup_requests: int = 0
 
     def summary(self) -> dict[str, Any]:
         """Aggregate all measurements into summary statistics."""
@@ -104,15 +131,59 @@ class BenchmarkResult:
             total_output / self.wall_time_s if self.wall_time_s and self.wall_time_s > 0 else None
         )
 
+        # Outcome classification: why each request ended the way it did.
+        outcomes: dict[str, int] = {}
+        for outcome in self.outcomes:
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        # "Good" requests completed without error (AIPerf good_request_fraction:
+        # errors stay in the denominator, so a shedding backend scores poorly).
+        good_count = outcomes.get("success", 0) + outcomes.get("truncated", 0)
+        total = len(self.success)
+        good_request_fraction = good_count / total if total else 0.0
+
+        # Goodput: successful requests meeting the configured SLOs, per second
+        # of the profiling window (DistServe-style SLO-attainment throughput).
+        # A request meets the ITL SLO when its per-request ITL p95 is within it
+        # (robust to single spikes); requests with a single token have no ITL
+        # and pass that check.
+        slo_block: dict[str, Any] | None = None
+        if self.slo and (self.slo.get("ttft_ms") or self.slo.get("itl_ms")):
+            slo_ttft = self.slo.get("ttft_ms")
+            slo_itl = self.slo.get("itl_ms")
+            meeting = 0
+            for i, ok in enumerate(self.success):
+                if not ok:
+                    continue
+                req_ttft = self.ttft_ms[i] if i < len(self.ttft_ms) else None
+                if slo_ttft is not None and (req_ttft is None or req_ttft > slo_ttft):
+                    continue
+                if slo_itl is not None:
+                    req_itl = self.itl_per_request[i] if i < len(self.itl_per_request) else []
+                    if req_itl and float(np.percentile(req_itl, 95)) > slo_itl:
+                        continue
+                meeting += 1
+            wall = self.wall_time_s
+            slo_block = {
+                "configured": self.slo,
+                "slo_attainment": meeting / total if total else 0.0,
+                "slo_meeting_requests": meeting,
+                "goodput": meeting / wall if wall and wall > 0 else None,
+                "goodput_fraction": meeting / total if total else 0.0,
+            }
+
         return {
             "endpoint_name": self.endpoint_name,
             "endpoint_url": self.endpoint_url,
             "model_name": self.model_name,
             "num_requests": self.num_requests,
             "concurrency": self.concurrency,
+            "warmup_requests": self.warmup_requests,
             "successful_requests": len(successes),
             "failed_requests": fail_count,
             "success_rate": len(successes) / self.num_requests if self.num_requests else 0.0,
+            "outcomes": outcomes,
+            "good_request_fraction": good_request_fraction,
+            "slo": slo_block,
             "ttft_ms": timed_stats(ttft),
             "latency_ms": timed_stats(latency),
             "inter_token_latency_ms": timed_stats(itl),
@@ -316,11 +387,13 @@ class BenchmarkEngine:
 
         latency_ms = (time.perf_counter() - start_time) * 1000.0
         success = error is None
+        outcome = classify_outcome(error, finish_reason)
 
         return {
             "request_id": request_id,
             "success": success,
             "error": error,
+            "outcome": outcome,
             "ttft_ms": ttft,
             "latency_ms": latency_ms,
             "itl_ms": itl,
@@ -344,6 +417,8 @@ class BenchmarkEngine:
         max_tokens: int | None = None,
         tools: list[dict] | None = None,
         tool_choice: str | dict | None = None,
+        warmup: int = 2,
+        slo: dict[str, float] | None = None,
     ) -> BenchmarkResult:
         """Run a benchmark with N concurrent requests against an endpoint.
 
@@ -359,6 +434,10 @@ class BenchmarkEngine:
             max_tokens: Optional generation cap.
             tools: Optional OpenAI-style tool definitions (function calling).
             tool_choice: Optional tool-choice control ("auto"/"required"/named).
+            warmup: Requests sent before the profiling window (excluded from
+                all metrics) to prime connections and server-side caches.
+            slo: Optional SLO config ``{"ttft_ms": x, "itl_ms": y}`` used for
+                goodput (SLO-attainment throughput).
 
         Returns:
             BenchmarkResult containing all measurements.
@@ -370,6 +449,8 @@ class BenchmarkEngine:
             prompt=prompt,
             num_requests=num_requests,
             concurrency=concurrency,
+            slo=slo,
+            warmup_requests=max(0, warmup),
         )
 
         semaphore = asyncio.Semaphore(concurrency)
@@ -398,8 +479,15 @@ class BenchmarkEngine:
                 return r
 
         timeout = aiohttp.ClientTimeout(total=self.timeout)
-        wall_start = time.perf_counter()
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            # Warmup phase: excluded from every metric. Primes connections and
+            # any server-side caches (KV/prefix) so the profiling window isn't
+            # polluted by cold-start effects.
+            for w in range(result.warmup_requests):
+                await self._single_request(
+                    session, endpoint_url, model_name, prompt, -1 - w, temperature, max_tokens
+                )
+            wall_start = time.perf_counter()
             tasks = [bounded_request(session, i) for i in range(num_requests)]
             responses = await asyncio.gather(*tasks)
         result.wall_time_s = time.perf_counter() - wall_start
@@ -408,10 +496,12 @@ class BenchmarkEngine:
             result.ttft_ms.append(r["ttft_ms"])
             result.latency_ms.append(r["latency_ms"])
             result.itl_ms.extend(r["itl_ms"])
+            result.itl_per_request.append(r["itl_ms"])
             result.tokens_generated.append(r["tokens_generated"])
             result.input_tokens.append(r["input_tokens"])
             result.output_tokens.append(r["output_tokens"])
             result.success.append(r["success"])
+            result.outcomes.append(r["outcome"])
             result.request_details.append(
                 {
                     "content": r.get("content"),
@@ -439,6 +529,8 @@ class BenchmarkEngine:
         max_tokens: int | None = None,
         tools: list[dict] | None = None,
         tool_choice: str | dict | None = None,
+        warmup: int = 2,
+        slo: dict[str, float] | None = None,
     ) -> BenchmarkResult:
         """Synchronous wrapper around run_single_benchmark.
 
@@ -453,6 +545,8 @@ class BenchmarkEngine:
             max_tokens: Optional generation cap.
             tools: Optional OpenAI-style tool definitions (function calling).
             tool_choice: Optional tool-choice control.
+            warmup: Requests excluded from metrics, sent before profiling.
+            slo: Optional SLO config for goodput.
 
         Returns:
             BenchmarkResult containing all measurements.
@@ -469,8 +563,116 @@ class BenchmarkEngine:
                 max_tokens=max_tokens,
                 tools=tools,
                 tool_choice=tool_choice,
+                warmup=warmup,
+                slo=slo,
             )
         )
+
+
+def detect_saturation(
+    levels: list[dict[str, Any]], gain_threshold: float = 0.05
+) -> dict[str, Any]:
+    """Find where throughput stops scaling across a concurrency sweep.
+
+    ``levels``: per-level dicts (ascending) with ``concurrency`` and
+    ``aggregate_output_tps``. A level "still scales" when throughput improved
+    over the previous level by more than ``gain_threshold`` (relative). The
+    saturation concurrency is the last level that still scaled; ``None`` when
+    every level kept scaling (the ceiling should be raised) or when there are
+    fewer than two usable levels.
+    """
+    usable = [lvl for lvl in levels if lvl.get("aggregate_output_tps")]
+    result: dict[str, Any] = {
+        "saturation_concurrency": None,
+        "still_scaling": None,
+        "levels_analyzed": len(usable),
+        "gain_threshold": gain_threshold,
+    }
+    if len(usable) < 2:
+        return result
+
+    saturation: int | None = None
+    still_scaling = True
+    prev_tps: float | None = None
+    for level in usable:
+        tps = level["aggregate_output_tps"]
+        if prev_tps is None or prev_tps <= 0 or (tps - prev_tps) / prev_tps > gain_threshold:
+            saturation = level.get("concurrency")
+        else:
+            still_scaling = False
+        prev_tps = tps
+
+    result["saturation_concurrency"] = saturation
+    result["still_scaling"] = still_scaling
+    return result
+
+
+def run_sweep(
+    engine: BenchmarkEngine,
+    endpoint_name: str,
+    endpoint_url: str,
+    model_name: str,
+    prompt: str,
+    levels: list[int],
+    num_requests: int = 10,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    warmup: int = 2,
+    slo: dict[str, float] | None = None,
+    tools: list[dict] | None = None,
+    tool_choice: str | dict | None = None,
+) -> dict[str, Any]:
+    """Run the same workload at ascending concurrency levels.
+
+    Returns ``{"levels": [{"concurrency", "summary"}, ...], "saturation": ...,
+    "best_goodput_concurrency": int | None}``. Each level is a full benchmark
+    run (with its own warmup), so levels are independent measurements.
+    """
+    level_results: list[dict[str, Any]] = []
+    for concurrency in sorted(levels):
+        result = engine.run_sync(
+            endpoint_name=endpoint_name,
+            endpoint_url=endpoint_url,
+            model_name=model_name,
+            prompt=prompt,
+            num_requests=num_requests,
+            concurrency=concurrency,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+            warmup=warmup,
+            slo=slo,
+        )
+        level_results.append(
+            {"concurrency": concurrency, "result": result, "summary": result.summary()}
+        )
+
+    saturation = detect_saturation(
+        [
+            {
+                "concurrency": lvl["concurrency"],
+                "aggregate_output_tps": lvl["summary"].get("aggregate_output_tps"),
+            }
+            for lvl in level_results
+        ]
+    )
+
+    best_goodput_concurrency = None
+    if slo:
+        candidates = [
+            lvl for lvl in level_results if (lvl["summary"].get("slo") or {}).get("goodput")
+        ]
+        if candidates:
+            best_goodput_concurrency = max(
+                candidates, key=lambda lvl: lvl["summary"]["slo"]["goodput"]
+            )["concurrency"]
+
+    return {
+        "levels": level_results,
+        "saturation": saturation,
+        "best_goodput_concurrency": best_goodput_concurrency,
+    }
 
 
 async def _chat_once_async(

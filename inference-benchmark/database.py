@@ -27,6 +27,9 @@ def _ensure_result_run_id() -> None:
         db.session.execute(text("ALTER TABLE results ADD COLUMN conformance_passed BOOLEAN"))
         db.session.execute(text("ALTER TABLE results ADD COLUMN conformance_detail TEXT"))
         db.session.commit()
+    if "outcome" not in columns:
+        db.session.execute(text("ALTER TABLE results ADD COLUMN outcome VARCHAR(30)"))
+        db.session.commit()
 
 
 def seed_workloads() -> None:
