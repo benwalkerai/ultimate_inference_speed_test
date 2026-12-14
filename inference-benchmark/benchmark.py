@@ -171,6 +171,20 @@ class BenchmarkResult:
                 "goodput_fraction": meeting / total if total else 0.0,
             }
 
+        # Estimated cost when the model has published pricing. Best-effort:
+        # any failure (no table, no app context) leaves it None.
+        cost_block: dict[str, Any] | None = None
+        try:
+            from pricing import estimate_cost
+
+            cost_block = estimate_cost(
+                self.model_name,
+                sum(t for t in self.input_tokens if t),
+                total_output,
+            )
+        except Exception:  # noqa: BLE001 — pricing is informational
+            cost_block = None
+
         return {
             "endpoint_name": self.endpoint_name,
             "endpoint_url": self.endpoint_url,
@@ -195,6 +209,7 @@ class BenchmarkResult:
             "total_tokens_generated": sum(t for t in self.tokens_generated if t),
             "total_input_tokens": sum(t for t in self.input_tokens if t),
             "total_output_tokens": total_output,
+            "cost": cost_block,
             "errors": self.errors[:10],
         }
 

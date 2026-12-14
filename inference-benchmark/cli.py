@@ -179,6 +179,13 @@ def _format_summary(summary: dict) -> str:
             f"mean={stats.get('mean')} p50={stats.get('p50')} "
             f"p95={stats.get('p95')} p99={stats.get('p99')}"
         )
+    cost = summary.get("cost")
+    if cost:
+        lines.append(
+            f"  Est. cost: ${cost['estimated_cost_usd']:.6f} "
+            f"({cost['matched_model']} via {cost['pricing_source']}: "
+            f"${cost['input_per_mtok']}/M in, ${cost['output_per_mtok']}/M out)"
+        )
     return "\n".join(lines)
 
 
@@ -686,6 +693,77 @@ def report_list(ctx: click.Context) -> None:
             f"#{r.id:<4} {r.title}  (window {r.window_days}d, "
             f"created {r.created_at.isoformat() if r.created_at else '?'}; view at /reports/{r.id})"
         )
+
+
+@cli.group()
+def price() -> None:
+    """Model pricing table (auto-built from public price lists)."""
+
+
+@price.command(name="refresh")
+@click.option(
+    "--source",
+    default="auto",
+    type=click.Choice(["auto", "openrouter", "litellm"]),
+    help="Price list source (auto: OpenRouter, falling back to LiteLLM).",
+)
+def price_refresh(source: str) -> None:
+    """Fetch the latest price lists and rebuild the pricing table."""
+    from pricing import PricingError, refresh_pricing
+
+    _get_app()
+    try:
+        stats = refresh_pricing(source)
+    except PricingError as exc:
+        click.echo(f"Pricing refresh failed: {exc}", err=True)
+        sys.exit(1)
+    click.echo(
+        f"Stored {stats['stored']} priced models from {stats['source']} "
+        f"at {stats['fetched_at']}"
+    )
+    if stats["errors"]:
+        click.echo("Warnings: " + "; ".join(stats["errors"]), err=True)
+
+
+@price.command(name="lookup")
+@click.argument("model")
+def price_lookup(model: str) -> None:
+    """Show pricing for MODEL (best-effort name matching)."""
+    from pricing import lookup_price
+
+    _get_app()
+    p = lookup_price(model)
+    if not p:
+        click.echo(f"No pricing found for '{model}'", err=True)
+        click.echo("Try: cli.py price refresh", err=True)
+        sys.exit(1)
+    click.echo(
+        f"{p['display_name']} ({p['model_id']}, via {p['source']}): "
+        f"${p['input_per_mtok']:.2f}/M input · ${p['output_per_mtok']:.2f}/M output"
+    )
+
+
+@price.command(name="list")
+@click.option("--limit", default=30, type=int, help="Max rows to show.")
+@click.option("--filter", "pattern", default=None, help="Substring filter on model id.")
+def price_list(limit: int, pattern: str | None) -> None:
+    """List stored pricing (newest table first)."""
+    from models import ModelPricing
+
+    _get_app()
+    query = ModelPricing.query
+    if pattern:
+        query = query.filter(ModelPricing.model_id.contains(pattern.lower()))
+    rows = query.order_by(ModelPricing.model_id).limit(limit).all()
+    if not rows:
+        click.echo("Pricing table is empty. Run: cli.py price refresh")
+        return
+    for r in rows:
+        click.echo(
+            f"{r.model_id:<55} ${r.input_per_mtok:>8.2f}/M in  "
+            f"${r.output_per_mtok:>8.2f}/M out  [{r.source}]"
+        )
+    click.echo(f"… showing {len(rows)} rows")
 
 
 if __name__ == "__main__":

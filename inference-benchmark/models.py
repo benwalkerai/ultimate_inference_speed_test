@@ -162,6 +162,21 @@ class BenchmarkRun(db.Model):  # type: ignore
         return data
 
 
+class ModelPricing(db.Model):  # type: ignore
+    """Per-model token pricing, auto-built from public price lists."""
+
+    __tablename__ = "model_pricing"
+
+    id: int = db.Column(db.Integer, primary_key=True)  # type: ignore
+    model_id: str = db.Column(db.String(300), unique=True, nullable=False, index=True)  # type: ignore
+    alias: str | None = db.Column(db.String(300), nullable=True, index=True)  # type: ignore
+    display_name: str | None = db.Column(db.String(300), nullable=True)  # type: ignore
+    input_per_mtok: float = db.Column(db.Float, nullable=False)  # type: ignore
+    output_per_mtok: float = db.Column(db.Float, nullable=False)  # type: ignore
+    source: str = db.Column(db.String(30), nullable=False)  # type: ignore
+    fetched_at: datetime = db.Column(db.DateTime, nullable=False)  # type: ignore
+
+
 class Report(db.Model):  # type: ignore
     """A generated analysis report (e.g. weekly) with its rendered HTML."""
 

@@ -91,6 +91,7 @@ def collect_stats(window_days: int = 7) -> dict[str, Any]:
                 "goodput": (summary.get("slo") or {}).get("goodput"),
                 "good_request_fraction": summary.get("good_request_fraction"),
                 "outcomes": summary.get("outcomes"),
+                "cost": summary.get("cost"),
             }
 
     return {
@@ -332,13 +333,14 @@ def render_report_html(
                 f"<td class='num'>{_fmt(m.get('prefill_p50'), '', 0)}</td>"
                 f"<td class='num'>{_fmt(m.get('aggregate_tps'))}</td>"
                 f"<td class='num'>{_fmt(m.get('goodput'), '', 2) if m.get('goodput') is not None else '—'}</td>"
+                f"<td class='num'>{('$' + format(m['cost']['estimated_cost_usd'], '.4f')) if m.get('cost') else '—'}</td>"
                 f"<td class='num'>{m.get('requests') or '—'}</td></tr>"
             )
     table_html = (
         "<table><thead><tr><th>Endpoint</th><th>Model</th><th>Workload</th><th>Category</th>"
         "<th class='num'>Success</th><th class='num'>TTFT p50 (ms)</th><th class='num'>Decode (tok/s)</th>"
         "<th class='num'>Prefill (tok/s)</th><th class='num'>Aggregate (tok/s)</th>"
-        "<th class='num'>Goodput (req/s)</th><th class='num'>Reqs</th>"
+        "<th class='num'>Goodput (req/s)</th><th class='num'>Est. cost</th><th class='num'>Reqs</th>"
         "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
         if rows
         else "<p class='muted'>No benchmark runs in this window.</p>"

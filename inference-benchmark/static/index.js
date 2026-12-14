@@ -357,6 +357,7 @@ function renderSummaries(summaries, runIds) {
                 ${stat("Requests", `${s.successful_requests}/${s.num_requests}`)}
                 ${s.slo ? stat("Goodput (SLO)", fmt(s.slo.goodput, 2, " req/s"), "accent") : ""}
                 ${s.slo ? stat("SLO attainment", `${((s.slo.slo_attainment || 0) * 100).toFixed(0)}%`, (s.slo.slo_attainment || 0) >= 0.95 ? "good" : "bad") : ""}
+                ${s.cost ? stat("Est. cost", `$${s.cost.estimated_cost_usd.toFixed(4)}`, "accent") : ""}
             </div>
             ${confRow}
             ${outcomeSummary(s) ? `<p class="muted small" style="margin-top:8px">Outcomes: ${esc(outcomeSummary(s))} · good requests ${((s.good_request_fraction || 0) * 100).toFixed(0)}%${s.warmup_requests ? ` · warmup ${s.warmup_requests}` : ""}</p>` : ""}
@@ -368,10 +369,56 @@ function renderSummaries(summaries, runIds) {
     });
 }
 
+// ---------------------------------------------------------------- pricing
+
+async function loadPricingStatus() {
+    const banner = $("pricingBanner");
+    if (!banner) return;
+    try {
+        const res = await fetch("/api/pricing");
+        const p = await res.json();
+        if (p.models > 0 && !p.stale) {
+            banner.classList.add("hidden");
+            return;
+        }
+        const reason = p.models === 0 ? "no pricing table yet" : "pricing data is stale";
+        banner.classList.remove("hidden");
+        banner.innerHTML = `
+            <div class="card" style="display:flex;align-items:center;gap:12px;padding:10px 16px">
+                <span class="muted small">Model pricing: ${reason} — runs will show no cost estimates until refreshed.</span>
+                <button id="pricingRefreshBtn" class="btn-primary" style="margin-left:auto" onclick="refreshPricing()">Refresh prices</button>
+            </div>`;
+    } catch {
+        /* pricing is informational — never block the console */
+    }
+}
+
+async function refreshPricing() {
+    const btn = $("pricingRefreshBtn");
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Fetching…";
+    }
+    try {
+        const res = await fetch("/api/pricing/refresh", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "refresh failed");
+        showStatus(`Pricing table rebuilt: ${data.stored} models from ${data.source}`, "success");
+    } catch (err) {
+        showStatus(`Pricing refresh failed: ${err.message}`, "error");
+    }
+    await loadPricingStatus();
+}
+
 document.addEventListener("DOMContentLoaded", () => {
     loadWorkloads();
     loadSuites();
     refreshEndpoints();
+    loadPricingStatus();
     if (window.Chart) {
         Chart.defaults.font.family = "'Inter', 'Segoe UI', Arial, sans-serif";
         Chart.defaults.color = "#94a3b8";

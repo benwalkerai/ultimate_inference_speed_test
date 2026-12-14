@@ -153,6 +153,16 @@ uv run python cli.py sweep --endpoint local-llama --workload prose-essay --level
 Options: `--endpoint`/`--url`/`--model`, `--workload`/`--prompt`, `--levels`,
 `--num-requests`, `--warmup`, `--slo-ttft-ms`, `--slo-itl-ms`.
 
+### `price`
+
+Manage the auto-built model pricing table (see [Pricing](#pricing--cost-estimates)).
+
+```bash
+uv run python cli.py price refresh
+uv run python cli.py price lookup gpt-4o
+uv run python cli.py price list --filter claude
+```
+
 ### `report`
 
 Generate and list analysis reports.
@@ -184,6 +194,9 @@ Base path: `/api`
 | `GET` | `/api/conformance/suites` | List built-in conformance suites |
 | `POST` | `/api/run-benchmark` | Run a benchmark (`endpoint_name`/`endpoints`, `workload`/`prompt`/`suite`, `num_requests`, `concurrency`, `temperature`, `max_tokens`, `warmup`, `slo_ttft_ms`/`slo_itl_ms` or `slo`) |
 | `POST` | `/api/run-sweep` | Concurrency sweep (`endpoint_name`, `levels`, `num_requests`, `warmup`, `slo`) — runs each level as its own stored run, returns saturation analysis |
+| `GET` | `/api/pricing` | Pricing table status (`models`, `source`, `refreshed_at`, `stale`) |
+| `POST` | `/api/pricing/refresh` | Rebuild the pricing table from public price lists (`source`: `auto`/`openrouter`/`litellm`) |
+| `GET` | `/api/pricing/lookup?model=` | Best-effort price lookup for a model name |
 | `GET` | `/api/runs` | List runs (`?endpoint_name=`, `?workload=`, `?limit=`) |
 | `GET` | `/api/runs/<id>` | One run + its per-request results |
 | `GET` | `/api/results` | List per-request results (`?endpoint_name=`, `?limit=`, paginated) |
@@ -300,6 +313,39 @@ Available check kinds for custom validation: `json_valid`, `json_schema`,
 `tool_called`, `tool_args_valid`, `no_tool_call`, `regex`, `contains`,
 `not_contains`, `word_count`, `bullet_count`, `not_truncated`.
 
+## Pricing & cost estimates
+
+Runs carry an estimated USD cost when the model has published per-token
+pricing. The price table is **auto-built from public price lists** — no API
+keys, no manual curation:
+
+| Source | Used for | Coverage |
+|--------|----------|----------|
+| OpenRouter `/api/v1/models` | primary | ~470 chat models, per-token `prompt`/`completion` pricing |
+| LiteLLM `model_prices_and_context_window.json` | fallback | 7k+ entries incl. bedrock/vertex/azure variants |
+
+```bash
+uv run python cli.py price refresh                    # rebuild the table (auto source)
+uv run python cli.py price refresh --source litellm   # force a specific source
+uv run python cli.py price lookup gpt-4o              # $2.50/M in · $10.00/M out
+uv run python cli.py price list --filter claude       # browse stored prices
+```
+
+Matching is best-effort by normalized model name: exact id → alias (last
+segment) → suffix. Every run summary gains a `cost` block (`estimated_cost_usd`,
+per-million rates, matched model + source) whenever the model is priced; the
+console, run detail pages, and report comparison tables show it. The console
+shows a "Refresh prices" banner when the table is empty or older than 7 days.
+
+```bash
+curl -X POST http://localhost:5000/api/pricing/refresh   # rebuild
+curl http://localhost:5000/api/pricing                   # table status
+curl "http://localhost:5000/api/pricing/lookup?model=gpt-4o"
+```
+
+Costs are estimates from list prices at refresh time — not billing truth.
+Batch/cache/discounted tiers are not modelled.
+
 ## Reports
 
 Reports aggregate stored runs over a window and pick deterministic leaders:
@@ -354,7 +400,7 @@ Percentiles (P50/P95/P99) use NumPy linear interpolation. Requests with missing 
 
 ## Development
 
-Run the test suite (132 tests, all must pass):
+Run the test suite (151 tests, all must pass):
 
 ```bash
 uv run pytest
@@ -398,6 +444,7 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with
 | `tests/test_report.py` | 12 | Report aggregation, leaders, judge, HTML rendering, full pipeline against a local server |
 | `tests/test_conformance.py` | 25 | Check validators, suite application, suite runs end-to-end against a local server |
 | `tests/test_metrics.py` | 23 | Outcome classification, goodput/SLO math, saturation detection, warmup exclusion, sweep API, context workloads |
+| `tests/test_pricing.py` | 19 | Price-list parsers, refresh/fallback, lookup matching, cost estimates, pricing API (no network) |
 
 Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 
@@ -412,7 +459,8 @@ inference-benchmark/
 ├── workloads.py        # Built-in workload profiles (10)
 ├── cli.py              # Click CLI (run, sweep, workloads, suites, report, export)
 ├── database.py         # SQLAlchemy db + create_app factory
-├── models.py           # Endpoint, Result, Workload, BenchmarkRun, Report
+├── models.py           # Endpoint, Result, Workload, BenchmarkRun, Report, ModelPricing
+├── pricing.py          # Auto-built price table (OpenRouter/LiteLLM) + cost estimates
 ├── main.py             # Dev server entrypoint
 ├── pyproject.toml      # Project config + dependencies
 ├── uv.lock             # Locked dependency versions
@@ -433,7 +481,8 @@ inference-benchmark/
     ├── test_workloads_runs.py # Workload CRUD/seeding, run lifecycle
     ├── test_report.py         # Report pipeline against a local server
     ├── test_conformance.py    # Validators + suite runs end-to-end
-    └── test_metrics.py        # Goodput/SLO, outcomes, warmup, sweeps
+    ├── test_metrics.py        # Goodput/SLO, outcomes, warmup, sweeps
+    └── test_pricing.py        # Parsers, refresh, lookup, cost estimates
 ```
 
 ## Troubleshooting

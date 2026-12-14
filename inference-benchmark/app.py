@@ -655,6 +655,44 @@ def results_page() -> str:
     return render_template("results.html")
 
 
+@app.get("/api/pricing")
+def get_pricing_status() -> tuple[Response, int]:
+    """Pricing table status: model count, source, freshness."""
+    from pricing import pricing_status
+
+    return jsonify(pricing_status()), 200
+
+
+@app.get("/api/pricing/lookup")
+def pricing_lookup_route() -> tuple[Response, int] | Response:
+    """Look up pricing for a model name (?model=...)."""
+    from pricing import lookup_price
+
+    model = request.args.get("model", "")
+    price = lookup_price(model)
+    if price is None:
+        return jsonify({"error": f"no pricing found for '{model}'"}), 404
+    return jsonify(price), 200
+
+
+@app.post("/api/pricing/refresh")
+@csrf.exempt
+@limiter.limit("5 per minute")
+def pricing_refresh_route() -> tuple[Response, int] | Response:
+    """Fetch the latest price lists and rebuild the pricing table."""
+    from pricing import PricingError, refresh_pricing
+
+    data = request.get_json(silent=True) or {}
+    source = str(data.get("source") or "auto")
+    try:
+        stats = refresh_pricing(source)
+    except PricingError as exc:
+        return jsonify({"error": str(exc)}), 502
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"pricing refresh failed: {exc}"}), 500
+    return jsonify(stats), 200
+
+
 @app.get("/api/results")
 @csrf.exempt
 def list_results() -> Response:

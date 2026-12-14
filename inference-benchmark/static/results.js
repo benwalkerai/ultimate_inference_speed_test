@@ -121,6 +121,7 @@ async function loadRunDetail(runId) {
                 <div class="stat"><div class="label">Tokens in/out</div><div class="value">${s.total_input_tokens ?? "—"} / ${s.total_output_tokens ?? "—"}</div></div>
                 ${s.slo ? `<div class="stat"><div class="label">Goodput (SLO)</div><div class="value accent">${fmt(s.slo.goodput, 2)} req/s · ${((s.slo.slo_attainment || 0) * 100).toFixed(0)}% attainment</div></div>` : ""}
                 ${s.good_request_fraction !== undefined ? `<div class="stat"><div class="label">Good requests</div><div class="value ${s.good_request_fraction >= 0.99 ? "good" : "bad"}">${(s.good_request_fraction * 100).toFixed(0)}%</div></div>` : ""}
+                ${s.cost ? `<div class="stat"><div class="label">Est. cost</div><div class="value accent">$${s.cost.estimated_cost_usd.toFixed(4)} <span class="muted small">(${esc(s.cost.matched_model)} via ${esc(s.cost.pricing_source)})</span></div></div>` : ""}
             </div>
             ${Object.keys(s.outcomes || {}).length ? `<p class="muted small" style="margin-top:8px">Outcomes: ${Object.entries(s.outcomes).map(([k, v]) => `${esc(k)}: ${v}`).join(" · ")}${s.warmup_requests ? ` · warmup ${s.warmup_requests} excluded` : ""}</p>` : ""}
             ${s.conformance ? `
