@@ -103,15 +103,19 @@ async function refreshEndpoints() {
     tbody.innerHTML = "";
     for (const ep of data.endpoints || []) {
         const tr = document.createElement("tr");
+        const hw = ep.hardware_profile ? esc(ep.hardware_profile.name) : "—";
+        const prov = ep.provider === "anthropic" ? '<span class="badge">anthropic</span>' : "openai";
         tr.innerHTML = `
             <td><input type="checkbox" class="ep-check" value="${esc(ep.name)}" checked ${ep.is_active ? "" : "disabled"}></td>
             <td>${esc(ep.name)} ${ep.is_active ? "" : '<span class="badge danger">inactive</span>'}</td>
             <td class="muted small">${esc(ep.url)}</td>
-            <td>${esc(ep.model_name)}</td>`;
+            <td>${esc(ep.model_name)}</td>
+            <td class="small">${prov}${ep.has_api_key ? " 🔑" : ""}</td>
+            <td class="muted small">${hw}</td>`;
         tbody.appendChild(tr);
     }
     if (!(data.endpoints || []).length) {
-        tbody.innerHTML = '<tr><td colspan="4" class="muted">No endpoints yet — add one below.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">No endpoints yet — add one below.</td></tr>';
     }
 }
 
@@ -123,18 +127,42 @@ async function addEndpoint() {
         showStatus("Name, URL and model are all required", "error");
         return;
     }
+    const payload = { name, url, model_name: model };
+    const provider = $("newProvider").value;
+    if (provider && provider !== "openai") payload.provider = provider;
+    const apiKey = $("newApiKey").value.trim();
+    if (apiKey) payload.api_key = apiKey;
+    const hardwareId = $("newHardware").value;
+    if (hardwareId) payload.hardware_profile_id = parseInt(hardwareId, 10);
     const res = await fetch("/api/endpoints", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, url, model_name: model }),
+        body: JSON.stringify(payload),
     });
     if (res.ok) {
-        $("newName").value = ""; $("newUrl").value = ""; $("newModel").value = "";
+        $("newName").value = ""; $("newUrl").value = ""; $("newModel").value = ""; $("newApiKey").value = "";
         showStatus(`Endpoint '${name}' saved`, "success");
         refreshEndpoints();
     } else {
         const data = await res.json().catch(() => ({}));
         showStatus(data.error || "Failed to add endpoint", "error");
+    }
+}
+
+async function loadHardwareOptions() {
+    const select = $("newHardware");
+    if (!select) return;
+    try {
+        const res = await fetch("/api/hardware");
+        const data = await res.json();
+        for (const h of data.hardware || []) {
+            const opt = document.createElement("option");
+            opt.value = h.id;
+            opt.textContent = `${h.name}${h.price_usd ? ` ($${h.price_usd}/unit)` : ""}`;
+            select.appendChild(opt);
+        }
+    } catch {
+        /* hardware list is optional */
     }
 }
 
@@ -418,6 +446,7 @@ document.addEventListener("DOMContentLoaded", () => {
     loadWorkloads();
     loadSuites();
     refreshEndpoints();
+    loadHardwareOptions();
     loadPricingStatus();
     if (window.Chart) {
         Chart.defaults.font.family = "'Inter', 'Segoe UI', Arial, sans-serif";

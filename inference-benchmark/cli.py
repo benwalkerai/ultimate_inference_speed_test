@@ -63,6 +63,8 @@ def _ensure_endpoint(
     name: str | None,
     url: str | None,
     model: str | None,
+    provider: str = "openai",
+    api_key: str | None = None,
 ) -> Endpoint | None:
     """Resolve an endpoint by name, or reuse/create one for an ad-hoc url/model.
 
@@ -82,7 +84,14 @@ def _ensure_endpoint(
         adhoc_name = f"adhoc-{hashlib.sha1(url.encode('utf-8')).hexdigest()[:10]}"
         endpoint = Endpoint.query.filter_by(name=adhoc_name).first()
         if endpoint is None:
-            endpoint = Endpoint(name=adhoc_name, url=url, model_name=model, is_active=True)
+            endpoint = Endpoint(
+                name=adhoc_name,
+                url=url,
+                model_name=model,
+                provider=provider,
+                api_key=api_key,
+                is_active=True,
+            )
             db.session.add(endpoint)
             db.session.commit()
         elif endpoint.url != url or endpoint.model_name != model:
@@ -109,6 +118,8 @@ def _persist_result(
 
     workload = Workload.query.filter_by(name=workload_name).first() if workload_name else None
     summary = result.summary()
+    if endpoint.hardware_profile:
+        summary["hardware"] = endpoint.hardware_profile.to_dict()
     if suite_name:
         summary["suite"] = suite_name
         if conformance_out:
@@ -231,6 +242,13 @@ def cli(ctx: click.Context, config: str | None) -> None:
 )
 @click.option("--slo-ttft-ms", default=None, type=float, help="TTFT SLO (ms) for goodput.")
 @click.option("--slo-itl-ms", default=None, type=float, help="Inter-token latency SLO (ms) for goodput.")
+@click.option(
+    "--provider",
+    default=None,
+    type=click.Choice(["openai", "anthropic"]),
+    help="Endpoint API dialect (default: openai; env ANTHROPIC_API_KEY used when anthropic).",
+)
+@click.option("--api-key", default=None, help="API key for the endpoint (stored with it).")
 @click.pass_context
 def run(
     ctx: click.Context,
@@ -247,6 +265,8 @@ def run(
     warmup: int,
     slo_ttft_ms: float | None,
     slo_itl_ms: float | None,
+    provider: str | None,
+    api_key: str | None,
 ) -> None:
     """Run a benchmark and persist results to the database."""
     cfg = ctx.obj.get("config", {})
@@ -258,8 +278,15 @@ def run(
     num_requests = num_requests or cfg.get("num_requests", num_requests)
     concurrency = concurrency or cfg.get("concurrency", concurrency)
 
+    import os
+
+    provider = provider or cfg.get("provider") or "openai"
+    api_key = api_key or cfg.get("api_key")
+    if provider == "anthropic" and not api_key:
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+
     _get_app()
-    target = _ensure_endpoint(name=endpoint, url=url, model=model)
+    target = _ensure_endpoint(name=endpoint, url=url, model=model, provider=provider, api_key=api_key)
     if target is None:
         sys.exit(1)
 
@@ -316,6 +343,8 @@ def run(
         tool_choice=suite_spec.get("tool_choice") if suite_spec else None,
         warmup=warmup,
         slo=slo,
+        provider=provider,
+        api_key=api_key,
     )
 
     conformance_out = None
@@ -375,6 +404,13 @@ def run(
 @click.option("--warmup", default=2, type=int, help="Warmup requests per level (excluded).")
 @click.option("--slo-ttft-ms", default=None, type=float, help="TTFT SLO (ms) for goodput.")
 @click.option("--slo-itl-ms", default=None, type=float, help="ITL SLO (ms) for goodput.")
+@click.option(
+    "--provider",
+    default=None,
+    type=click.Choice(["openai", "anthropic"]),
+    help="Endpoint API dialect (default: openai).",
+)
+@click.option("--api-key", default=None, help="API key for the endpoint.")
 @click.pass_context
 def sweep(
     ctx: click.Context,
@@ -388,6 +424,8 @@ def sweep(
     warmup: int,
     slo_ttft_ms: float | None,
     slo_itl_ms: float | None,
+    provider: str | None,
+    api_key: str | None,
 ) -> None:
     """Concurrency sweep: find where throughput saturates for this workload."""
     from benchmark import run_sweep
@@ -399,7 +437,7 @@ def sweep(
     workload = workload or cfg.get("workload")
 
     _get_app()
-    target = _ensure_endpoint(name=endpoint, url=url, model=model)
+    target = _ensure_endpoint(name=endpoint, url=url, model=model, provider=provider, api_key=api_key)
     if target is None:
         sys.exit(1)
 
@@ -425,6 +463,13 @@ def sweep(
         click.echo("Provide 1-8 concurrency levels.", err=True)
         sys.exit(1)
 
+    import os
+
+    provider = provider or cfg.get("provider") or "openai"
+    api_key = api_key or cfg.get("api_key")
+    if provider == "anthropic" and not api_key:
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+
     slo = None
     if slo_ttft_ms is not None or slo_itl_ms is not None:
         slo = {}
@@ -449,6 +494,8 @@ def sweep(
         num_requests=num_requests,
         warmup=warmup,
         slo=slo,
+        provider=provider,
+        api_key=api_key,
     )
 
     click.echo("\n%-12s %-14s %-14s %-12s %-12s" % ("Concurrency", "Agg tok/s", "Goodput req/s", "TTFT p50", "Success"))
@@ -764,6 +811,79 @@ def price_list(limit: int, pattern: str | None) -> None:
             f"${r.output_per_mtok:>8.2f}/M out  [{r.source}]"
         )
     click.echo(f"… showing {len(rows)} rows")
+
+
+
+@cli.group()
+def hardware() -> None:
+    """Hardware profiles (GPU specs + price) for endpoints."""
+
+
+@hardware.command(name="list")
+def hardware_list() -> None:
+    """List stored hardware profiles."""
+    from models import HardwareProfile
+
+    _get_app()
+    rows = HardwareProfile.query.order_by(HardwareProfile.name).all()
+    if not rows:
+        click.echo("No hardware profiles stored.")
+        return
+    click.echo(
+        "%-34s %8s %12s %8s %12s  %s"
+        % ("Name", "VRAM", "BW (GB/s)", "TDP", "Price", "Source")
+    )
+    click.echo("-" * 96)
+    for h in rows:
+        click.echo(
+            "%-34s %8s %12s %8s %12s  %s%s"
+            % (
+                h.name[:34],
+                h.vram_gb if h.vram_gb is not None else "—",
+                h.memory_bandwidth_gbps if h.memory_bandwidth_gbps is not None else "—",
+                h.tdp_w if h.tdp_w is not None else "—",
+                f"${h.price_usd:,.0f}" if h.price_usd is not None else "—",
+                h.source,
+                "" if h.verified else " (unverified)",
+            )
+        )
+
+
+@hardware.command(name="enrich")
+@click.argument("name")
+@click.option("--llm-endpoint", required=True, help="Configured endpoint used to look up specs.")
+def hardware_enrich(name: str, llm_endpoint: str) -> None:
+    """Fetch specs/price for NAME via an LLM endpoint (schema-validated)."""
+    from hardware import HardwareEnrichError, enrich_from_llm
+    from models import Endpoint as EpModel, HardwareProfile
+
+    _get_app()
+    ep = EpModel.query.filter_by(name=llm_endpoint, is_active=True).first()
+    if not ep:
+        click.echo(f"LLM endpoint '{llm_endpoint}' not found or inactive.", err=True)
+        sys.exit(1)
+    try:
+        data = enrich_from_llm(name, ep.url, ep.model_name, ep.provider or "openai", ep.api_key)
+    except HardwareEnrichError as exc:
+        click.echo(f"Enrichment failed: {exc}", err=True)
+        sys.exit(1)
+
+    row = HardwareProfile.query.filter_by(name=name).first()
+    if row is None:
+        row = HardwareProfile(name=name)
+        db.session.add(row)
+    row.vram_gb = data.get("vram_gb")
+    row.memory_bandwidth_gbps = data.get("memory_bandwidth_gbps")
+    row.tdp_w = data.get("tdp_w")
+    row.price_usd = data.get("price_usd")
+    row.notes = data.get("notes")
+    row.source = f"llm:{llm_endpoint}"
+    row.verified = True
+    db.session.commit()
+    click.echo(
+        f"Stored {row.name}: {row.vram_gb} GB, {row.memory_bandwidth_gbps} GB/s, "
+        f"{row.tdp_w} W, ${row.price_usd} (via {row.source})"
+    )
 
 
 if __name__ == "__main__":

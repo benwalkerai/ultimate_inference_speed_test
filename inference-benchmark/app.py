@@ -75,6 +75,87 @@ limiter = Limiter(
 )
 
 # ---------------------------------------------------------------------------
+# Optional API-key authentication
+# ---------------------------------------------------------------------------
+# When INFERENCE_BENCHMARK_API_KEY is set, every request must present the key:
+#   - /api/* : X-API-Key header or "Authorization: Bearer <key>"
+#   - pages  : session cookie from POST /login (a small form), else redirect
+# When the variable is unset the app stays open (previous behaviour).
+
+import hmac  # noqa: E402
+import os  # noqa: E402
+import secrets  # noqa: E402
+
+from werkzeug.wrappers import Response as WerkzeugResponse  # noqa: E402
+
+from flask import redirect, render_template_string, session, url_for  # noqa: E402
+
+app.secret_key = os.environ.get("INFERENCE_BENCHMARK_SECRET_KEY") or secrets.token_hex(32)
+
+AUTH_EXEMPT_PATHS = ("/health", "/login", "/favicon.ico")
+AUTH_EXEMPT_PREFIXES = ("/static/",)
+
+_LOGIN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Inference Benchmark — sign in</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0">
+<form method="post" style="background:#1e293b;padding:2rem;border-radius:12px;width:320px">
+<h2 style="margin-top:0">Inference Benchmark</h2>
+<p style="color:#94a3b8;font-size:0.9rem">Enter the API key to continue.</p>
+{% if error %}<p style="color:#f87171;font-size:0.9rem">{{ error }}</p>{% endif %}
+<input type="password" name="api_key" placeholder="API key" autofocus
+       style="width:100%;padding:0.6rem;margin:0.5rem 0;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;box-sizing:border-box">
+<button type="submit" style="width:100%;padding:0.6rem;border-radius:8px;border:0;background:#6366f1;color:#fff;cursor:pointer">Sign in</button>
+</form></body></html>"""
+
+
+def _supplied_key() -> str:
+    header_key = request.headers.get("X-API-Key") or ""
+    if header_key:
+        return header_key
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        return auth_header[len("Bearer ") :]
+    return ""
+
+
+@app.before_request
+def require_api_key() -> WerkzeugResponse | tuple[WerkzeugResponse, int] | None:
+    """Gate the app behind INFERENCE_BENCHMARK_API_KEY when it is set."""
+    key = os.environ.get("INFERENCE_BENCHMARK_API_KEY")
+    if not key:
+        return None
+    path = request.path
+    if path in AUTH_EXEMPT_PATHS or path.startswith(AUTH_EXEMPT_PREFIXES):
+        return None
+    if session.get("auth_ok"):
+        return None
+    if hmac.compare_digest(_supplied_key(), key):
+        return None
+    if path.startswith("/api/"):
+        return jsonify({"error": "unauthorized: valid API key required"}), 401
+    return redirect(url_for("login_page", next=path))
+
+
+@app.route("/login", methods=["GET", "POST"])
+@csrf.exempt
+def login_page() -> WerkzeugResponse | str | tuple[str, int]:
+    """Minimal sign-in form for the page UI (API clients use headers)."""
+    key = os.environ.get("INFERENCE_BENCHMARK_API_KEY")
+    if not key:
+        return redirect(url_for("index"))
+    if request.method == "POST":
+        supplied = request.form.get("api_key", "")
+        if hmac.compare_digest(supplied, key):
+            session["auth_ok"] = True
+            next_url = request.args.get("next") or "/"
+            # Only allow relative redirects (no open-redirect).
+            if not next_url.startswith("/") or next_url.startswith("//"):
+                next_url = "/"
+            return redirect(next_url)
+        return render_template_string(_LOGIN_PAGE, error="Invalid API key"), 401
+    return render_template_string(_LOGIN_PAGE, error=None)
+
+# ---------------------------------------------------------------------------
 # Simple TTL cache (single-instance dev server). Invalidated on writes.
 # ---------------------------------------------------------------------------
 
@@ -193,7 +274,25 @@ def create_endpoint() -> tuple[Response, int] | Response:
     if Endpoint.query.filter_by(name=name).first():
         return jsonify({"error": f"Endpoint '{name}' already exists"}), 409
 
-    endpoint = Endpoint(name=name, url=url, model_name=model_name)
+    provider = data.get("provider") or "openai"
+    if provider not in ("openai", "anthropic"):
+        return jsonify({"error": "provider must be 'openai' or 'anthropic'"}), 400
+
+    hardware_profile_id = data.get("hardware_profile_id")
+    if hardware_profile_id is not None:
+        from models import HardwareProfile
+
+        if HardwareProfile.query.get(int(hardware_profile_id)) is None:
+            return jsonify({"error": "hardware_profile_id not found"}), 400
+
+    endpoint = Endpoint(
+        name=name,
+        url=url,
+        model_name=model_name,
+        provider=provider,
+        api_key=data.get("api_key"),
+        hardware_profile_id=int(hardware_profile_id) if hardware_profile_id is not None else None,
+    )
     db.session.add(endpoint)
     db.session.commit()
     cache_clear()
@@ -372,6 +471,8 @@ def run_benchmark() -> tuple[Response, int]:
                 tool_choice=context["tool_choice"],
                 warmup=warmup,
                 slo=slo,
+                provider=endpoint.provider or "openai",
+                api_key=endpoint.api_key,
             )
 
             # Optional conformance validation of the responses.
@@ -399,6 +500,8 @@ def run_benchmark() -> tuple[Response, int]:
             summary = result.summary()
             summary["workload"] = workload.name if workload else None
             summary["workload_category"] = workload.category if workload else None
+            if endpoint.hardware_profile:
+                summary["hardware"] = endpoint.hardware_profile.to_dict()
             if conformance_summary:
                 summary["suite"] = conformance_summary["suite"]
                 summary["conformance"] = conformance_summary
@@ -480,6 +583,8 @@ def run_sweep_route() -> tuple[Response, int] | Response:
             slo=slo,
             tools=context["tools"],
             tool_choice=context["tool_choice"],
+            provider=endpoint.provider or "openai",
+            api_key=endpoint.api_key,
         )
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"sweep failed: {exc}"}), 500
@@ -487,6 +592,8 @@ def run_sweep_route() -> tuple[Response, int] | Response:
     # Persist every level as its own run (summary + per-request rows).
     run_ids = []
     for level in sweep["levels"]:
+        if endpoint.hardware_profile:
+            level["summary"]["hardware"] = endpoint.hardware_profile.to_dict()
         run = BenchmarkRun(
             endpoint_id=endpoint.id,
             workload_id=context["workload"].id if context["workload"] else None,
@@ -691,6 +798,63 @@ def pricing_refresh_route() -> tuple[Response, int] | Response:
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": f"pricing refresh failed: {exc}"}), 500
     return jsonify(stats), 200
+
+
+@app.get("/api/hardware")
+def list_hardware() -> tuple[Response, int]:
+    """List stored hardware profiles."""
+    from models import HardwareProfile
+
+    rows = HardwareProfile.query.order_by(HardwareProfile.name).all()
+    return jsonify({"hardware": [h.to_dict() for h in rows]}), 200
+
+
+@app.post("/api/hardware/enrich")
+@csrf.exempt
+@limiter.limit("20 per minute")
+def hardware_enrich_route() -> tuple[Response, int] | Response:
+    """Create/refresh a hardware profile by asking a configured LLM endpoint.
+
+    Body: ``{"name": "NVIDIA H200", "llm_endpoint_name": "my-judge"}``. The
+    LLM response is schema-validated before storage (source marked ``llm``).
+    """
+    from hardware import HardwareEnrichError, enrich_from_llm
+    from models import HardwareProfile
+
+    data = request.get_json(force=True) or {}
+    name = (data.get("name") or "").strip()
+    llm_endpoint_name = data.get("llm_endpoint_name")
+    if not name or not llm_endpoint_name:
+        return jsonify({"error": "name and llm_endpoint_name are required"}), 400
+
+    llm_endpoint = Endpoint.query.filter_by(name=llm_endpoint_name, is_active=True).first()
+    if not llm_endpoint:
+        return jsonify({"error": f"LLM endpoint '{llm_endpoint_name}' not found or inactive"}), 404
+
+    try:
+        profile_data = enrich_from_llm(
+            name,
+            llm_endpoint.url,
+            llm_endpoint.model_name,
+            llm_endpoint.provider or "openai",
+            llm_endpoint.api_key,
+        )
+    except HardwareEnrichError as exc:
+        return jsonify({"error": str(exc)}), 502
+
+    row = HardwareProfile.query.filter_by(name=name).first()
+    if row is None:
+        row = HardwareProfile(name=name)
+        db.session.add(row)
+    row.vram_gb = profile_data.get("vram_gb")
+    row.memory_bandwidth_gbps = profile_data.get("memory_bandwidth_gbps")
+    row.tdp_w = profile_data.get("tdp_w")
+    row.price_usd = profile_data.get("price_usd")
+    row.notes = profile_data.get("notes")
+    row.source = f"llm:{llm_endpoint_name}"
+    row.verified = True  # schema-validated machine output
+    db.session.commit()
+    return jsonify(row.to_dict()), 200
 
 
 @app.get("/api/results")

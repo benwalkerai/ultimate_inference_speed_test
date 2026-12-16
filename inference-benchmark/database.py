@@ -32,6 +32,34 @@ def _ensure_result_run_id() -> None:
         db.session.commit()
 
 
+def _ensure_endpoint_columns() -> None:
+    """Add provider/api_key/hardware_profile_id to pre-existing endpoints tables."""
+    inspector = inspect(db.engine)
+    if "endpoints" not in inspector.get_table_names():
+        return
+    columns = {col["name"] for col in inspector.get_columns("endpoints")}
+    if "provider" not in columns:
+        db.session.execute(
+            text("ALTER TABLE endpoints ADD COLUMN provider VARCHAR(20) NOT NULL DEFAULT 'openai'")
+        )
+        db.session.commit()
+    if "api_key" not in columns:
+        db.session.execute(text("ALTER TABLE endpoints ADD COLUMN api_key VARCHAR(500)"))
+        db.session.commit()
+    if "hardware_profile_id" not in columns:
+        db.session.execute(
+            text("ALTER TABLE endpoints ADD COLUMN hardware_profile_id INTEGER REFERENCES hardware_profiles (id)")
+        )
+        db.session.commit()
+
+
+def seed_hardware() -> None:
+    """Insert built-in hardware profiles that do not exist yet. Idempotent."""
+    from hardware import seed_hardware as _seed
+
+    _seed()
+
+
 def seed_workloads() -> None:
     """Insert built-in workload profiles that do not exist yet. Idempotent."""
     from models import Workload
@@ -73,7 +101,9 @@ def create_app() -> Flask:
     with app.app_context():
         db.create_all()
         _ensure_result_run_id()
+        _ensure_endpoint_columns()
         _seed_workloads()
+        seed_hardware()
 
     return app
 

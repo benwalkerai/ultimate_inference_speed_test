@@ -21,6 +21,11 @@ class Endpoint(db.Model):  # type: ignore
     name: str = db.Column(db.String(100), nullable=False, unique=True)  # type: ignore
     url: str = db.Column(db.String(500), nullable=False)  # type: ignore
     model_name: str = db.Column(db.String(100), nullable=False)  # type: ignore
+    provider: str = db.Column(db.String(20), default="openai", nullable=False)  # type: ignore
+    api_key: str | None = db.Column(db.String(500), nullable=True)  # type: ignore
+    hardware_profile_id: int | None = db.Column(  # type: ignore
+        db.Integer, db.ForeignKey("hardware_profiles.id"), nullable=True
+    )
     is_active: bool = db.Column(db.Boolean, default=True, nullable=False)  # type: ignore
     created_at: datetime = db.Column(db.DateTime, default=_utcnow, nullable=False)  # type: ignore
     updated_at: datetime = db.Column(  # type: ignore
@@ -29,6 +34,7 @@ class Endpoint(db.Model):  # type: ignore
 
     results = db.relationship("Result", backref="endpoint", lazy="dynamic", cascade="all, delete-orphan")  # type: ignore
     runs = db.relationship("BenchmarkRun", backref="endpoint", lazy="dynamic", cascade="all, delete-orphan")  # type: ignore
+    hardware_profile = db.relationship("HardwareProfile", lazy="joined")  # type: ignore
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -36,9 +42,42 @@ class Endpoint(db.Model):  # type: ignore
             "name": self.name,
             "url": self.url,
             "model_name": self.model_name,
+            "provider": self.provider,
+            "has_api_key": bool(self.api_key),
+            "hardware_profile": self.hardware_profile.to_dict() if self.hardware_profile else None,
             "is_active": self.is_active,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class HardwareProfile(db.Model):  # type: ignore
+    """Hardware behind an endpoint (GPU specs + price) for cost normalisation."""
+
+    __tablename__ = "hardware_profiles"
+
+    id: int = db.Column(db.Integer, primary_key=True)  # type: ignore
+    name: str = db.Column(db.String(200), nullable=False, unique=True)  # type: ignore
+    vram_gb: float | None = db.Column(db.Float, nullable=True)  # type: ignore
+    memory_bandwidth_gbps: float | None = db.Column(db.Float, nullable=True)  # type: ignore
+    tdp_w: float | None = db.Column(db.Float, nullable=True)  # type: ignore
+    price_usd: float | None = db.Column(db.Float, nullable=True)  # type: ignore
+    source: str = db.Column(db.String(100), nullable=False, default="curated")  # type: ignore
+    verified: bool = db.Column(db.Boolean, default=False, nullable=False)  # type: ignore
+    notes: str | None = db.Column(db.Text, nullable=True)  # type: ignore
+    created_at: datetime = db.Column(db.DateTime, default=_utcnow, nullable=False)  # type: ignore
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "vram_gb": self.vram_gb,
+            "memory_bandwidth_gbps": self.memory_bandwidth_gbps,
+            "tdp_w": self.tdp_w,
+            "price_usd": self.price_usd,
+            "source": self.source,
+            "verified": self.verified,
+            "notes": self.notes,
         }
 
 

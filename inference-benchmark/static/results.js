@@ -122,6 +122,7 @@ async function loadRunDetail(runId) {
                 ${s.slo ? `<div class="stat"><div class="label">Goodput (SLO)</div><div class="value accent">${fmt(s.slo.goodput, 2)} req/s · ${((s.slo.slo_attainment || 0) * 100).toFixed(0)}% attainment</div></div>` : ""}
                 ${s.good_request_fraction !== undefined ? `<div class="stat"><div class="label">Good requests</div><div class="value ${s.good_request_fraction >= 0.99 ? "good" : "bad"}">${(s.good_request_fraction * 100).toFixed(0)}%</div></div>` : ""}
                 ${s.cost ? `<div class="stat"><div class="label">Est. cost</div><div class="value accent">$${s.cost.estimated_cost_usd.toFixed(4)} <span class="muted small">(${esc(s.cost.matched_model)} via ${esc(s.cost.pricing_source)})</span></div></div>` : ""}
+                ${s.hardware ? `<div class="stat"><div class="label">Hardware</div><div class="value">${esc(s.hardware.name)}${s.hardware.vram_gb ? ` · ${s.hardware.vram_gb} GB` : ""}${s.hardware.memory_bandwidth_gbps ? ` · ${s.hardware.memory_bandwidth_gbps} GB/s` : ""}${s.hardware.price_usd ? ` · $${Number(s.hardware.price_usd).toLocaleString()}` : ""}</div></div>` : ""}
             </div>
             ${Object.keys(s.outcomes || {}).length ? `<p class="muted small" style="margin-top:8px">Outcomes: ${Object.entries(s.outcomes).map(([k, v]) => `${esc(k)}: ${v}`).join(" · ")}${s.warmup_requests ? ` · warmup ${s.warmup_requests} excluded` : ""}</p>` : ""}
             ${s.conformance ? `

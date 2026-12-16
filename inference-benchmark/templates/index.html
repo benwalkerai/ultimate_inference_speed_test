@@ -55,6 +55,8 @@
                         <th>Name</th>
                         <th>URL</th>
                         <th>Model</th>
+                        <th>Provider</th>
+                        <th>Hardware</th>
                     </tr>
                 </thead>
                 <tbody id="endpointTable"></tbody>
@@ -71,6 +73,23 @@
                 <div class="form-group">
                     <label for="newModel">Model</label>
                     <input id="newModel" placeholder="llama-3.1-70b">
+                </div>
+                <div class="form-group">
+                    <label for="newProvider">Provider</label>
+                    <select id="newProvider">
+                        <option value="openai">OpenAI-compatible</option>
+                        <option value="anthropic">Anthropic</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="newApiKey">API key (optional)</label>
+                    <input id="newApiKey" type="password" placeholder="stored with the endpoint">
+                </div>
+                <div class="form-group">
+                    <label for="newHardware">Hardware (optional)</label>
+                    <select id="newHardware">
+                        <option value="">None</option>
+                    </select>
                 </div>
                 <div class="form-group" style="display:flex;align-items:end">
                     <button class="btn-primary" onclick="addEndpoint()">Add Endpoint</button>

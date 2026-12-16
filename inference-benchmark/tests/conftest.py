@@ -5,7 +5,7 @@ import pytest
 
 from app import app as flask_app, limiter
 from database import db as database
-from database import seed_workloads
+from database import seed_hardware, seed_workloads
 from models import Endpoint
 
 # Rate limiting is a production concern; it must not flake the test suite.
@@ -22,6 +22,7 @@ def test_app():
     with flask_app.app_context():
         database.create_all()
         seed_workloads()
+        seed_hardware()
         yield flask_app
 
     with flask_app.app_context():

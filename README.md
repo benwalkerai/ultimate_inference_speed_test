@@ -4,17 +4,21 @@ Benchmark and compare LLM inference endpoints. Measure time-to-first-token (TTFT
 
 ## Features
 
-- **Benchmark runner** — concurrent requests against any OpenAI-compatible `/v1/chat/completions` endpoint, with TTFT, inter-token latency, and tokens/sec per request.
-- **Workload profiles** — built-in work types (chat, prose, code, reasoning, summarization, structured JSON) with distinct input/output profiles; add your own via API or CLI.
+- **Benchmark runner** — concurrent requests against any OpenAI-compatible `/v1/chat/completions` endpoint or native **Anthropic Messages API** endpoint (`provider: anthropic`), with TTFT, inter-token latency, and tokens/sec per request.
+- **Workload profiles** — built-in work types (chat, prose, code, reasoning, summarization, structured JSON, long-context, shared-prefix) with distinct input/output profiles; add your own via API or CLI.
 - **Conformance suites** — deterministic validation of what models actually *produce*: JSON-schema conformance, tool selection + argument validity, negative tool-call tests, format constraints. Scores per run and per request.
+- **Goodput & SLOs** — requests-per-second that meet configured TTFT/ITL targets, concurrency sweeps that find the saturation point and best operating point.
 - **Hardware-oriented metrics** — decode tok/s (generation speed), prefill tok/s (prompt-processing speed), aggregate throughput under concurrency, all with p50/p95/p99.
+- **Hardware profiles** — attach GPU specs (VRAM, bandwidth, TDP, price) to endpoints; built-in curated profiles for common accelerators, plus LLM-powered enrichment (`POST /api/hardware/enrich`) that schema-validates machine-returned specs before storing them.
+- **API-key auth** — optional gate for the whole app (`INFERENCE_BENCHMARK_API_KEY`); per-endpoint API keys for authenticated upstreams (Anthropic `x-api-key`, OpenAI `Authorization: Bearer`). Keys are never echoed back by the API.
+- **Cost estimates** — auto-built pricing table (OpenRouter primary, LiteLLM fallback) gives every run an estimated USD cost.
 - **Run history** — every benchmark is a stored `BenchmarkRun` grouping its per-request results; compare the latest run per endpoint × workload.
 - **Web UI** — configure endpoints, pick a workload, run benchmarks, and explore runs, comparisons, and charts.
 - **Reports** — deterministic periodic reports (fastest decode, lowest TTFT, most reliable, best for code, highest throughput) with an optional LLM judge for the intelligence ranking; viewable in the browser and storable as standalone HTML.
 - **REST API** — create endpoints/workloads, run benchmarks, list/fetch runs and results, generate reports.
-- **CLI** — `run`, `workloads`, `list-results`, `export`, and `report generate/list` commands for scripting and CI.
-- **Persistence** — SQLite (or any SQLAlchemy-backed DB) stores endpoints, workloads, runs, per-request results, and reports.
-- **Tests + CI** — 84 tests (unit + integration, incl. SSE-parsing and report-pipeline tests against real local servers) run on every push via GitHub Actions.
+- **CLI** — `run`, `sweep`, `workloads`, `list-results`, `export`, `price`, `hardware`, and `report generate/list` commands for scripting and CI.
+- **Persistence** — SQLite (or any SQLAlchemy-backed DB) stores endpoints, workloads, runs, per-request results, hardware profiles, pricing, and reports.
+- **Tests + CI** — 189 tests (unit + integration, incl. SSE-parsing, Anthropic-streaming, auth, and report-pipeline tests against real local servers) run on every push via GitHub Actions.
 
 ## Install
 
@@ -41,6 +45,9 @@ Configuration is read from environment variables and, for the CLI, an optional J
 |----------|---------|-------------|
 | `DATABASE_URL` | `sqlite:///benchmark.db` | SQLAlchemy database URI |
 | `INFERENCE_BENCHMARK_CONFIG` | — | Path to a JSON config file used by the CLI |
+| `INFERENCE_BENCHMARK_API_KEY` | — (auth off) | When set, every request must present this key (`X-API-Key` header, `Authorization: Bearer`, or the `/login` page form) |
+| `INFERENCE_BENCHMARK_SECRET_KEY` | random per boot | Flask session signing key (only needed to keep login sessions across restarts) |
+| `ANTHROPIC_API_KEY` | — | Fallback key for `--provider anthropic` CLI runs when no `--api-key` is given |
 
 A CLI config file (`benchmark.config.json`) can set defaults so you don't repeat flags:
 
@@ -108,7 +115,7 @@ uv run python cli.py run --url http://localhost:8080/v1/chat/completions \
 uv run python cli.py run --config benchmark.config.json
 ```
 
-Options: `--endpoint`, `--url`, `--model`, `--prompt`, `--num-requests`, `--concurrency`, `--config`.
+Options: `--endpoint`, `--url`, `--model`, `--prompt`, `--workload`, `--suite`, `--num-requests`, `--concurrency`, `--temperature`, `--max-tokens`, `--warmup`, `--slo-ttft-ms`, `--slo-itl-ms`, `--provider (openai|anthropic)`, `--api-key`, `--config`.
 
 ### `list-results`
 
@@ -163,6 +170,17 @@ uv run python cli.py price lookup gpt-4o
 uv run python cli.py price list --filter claude
 ```
 
+### `hardware`
+
+List stored hardware profiles and enrich them via an LLM endpoint (see [Providers & hardware](#providers-hardware--auth)).
+
+```bash
+uv run python cli.py hardware list
+
+# Ask a configured LLM endpoint for specs/price; the reply is schema-validated
+uv run python cli.py hardware enrich "NVIDIA H200 141GB" --llm-endpoint my-judge
+```
+
 ### `report`
 
 Generate and list analysis reports.
@@ -188,7 +206,9 @@ Base path: `/api`
 |--------|----------|-------------|
 | `GET` | `/health` | Health check (`{"status": "ok"}`) |
 | `GET` | `/api/endpoints` | List all configured endpoints |
-| `POST` | `/api/endpoints` | Create an endpoint (`name`, `url`, `model_name`) |
+| `POST` | `/api/endpoints` | Create an endpoint (`name`, `url`, `model_name`, optional `provider`, `api_key`, `hardware_profile_id`) |
+| `GET` | `/api/hardware` | List hardware profiles (built-in + LLM-enriched) |
+| `POST` | `/api/hardware/enrich` | Fetch specs/price for a device via an LLM endpoint (`name`, `llm_endpoint_name`); schema-validated before storage |
 | `GET` | `/api/workloads` | List workload profiles (built-in + custom) |
 | `POST` | `/api/workloads` | Create a custom workload (`name`, `prompt`, `category`) |
 | `GET` | `/api/conformance/suites` | List built-in conformance suites |
@@ -221,6 +241,9 @@ Request:
 ```json
 { "name": "local-llama", "url": "http://localhost:8080/v1/chat/completions", "model_name": "llama-3.1-8b" }
 ```
+For an Anthropic endpoint set `"provider": "anthropic"` (URL is the Messages endpoint, e.g. `https://api.anthropic.com/v1/messages`) and optionally `"api_key": "***"` — the key is stored with the endpoint and sent as `x-api-key`, but is never returned by the API (responses include `has_api_key: true/false` instead).
+Optional `"hardware_profile_id"` links the endpoint to a hardware profile so runs carry hardware context and cost estimates.
+
 Response (201): the created endpoint object.
 
 **Run benchmark** — `POST /api/run-benchmark`
@@ -346,6 +369,16 @@ curl "http://localhost:5000/api/pricing/lookup?model=gpt-4o"
 Costs are estimates from list prices at refresh time — not billing truth.
 Batch/cache/discounted tiers are not modelled.
 
+## Providers, hardware & auth
+
+**Anthropic support.** Endpoints carry a `provider` field (`openai` — the default — or `anthropic`). Anthropic endpoints speak the native Messages API: `x-api-key` + `anthropic-version` headers, `max_tokens` required (defaults to 1024), OpenAI-style tools converted to Anthropic `input_schema` tools, and SSE events (`content_block_delta`, `message_delta` usage, `stop_reason`) parsed natively — including `tool_use` blocks (reassembled into the same `tool_calls` shape as OpenAI) and `max_tokens` stop reasons classified as `truncated`. Servers that ignore `stream: true` and return a JSON body are handled too.
+
+**Hardware profiles.** `HardwareProfile` rows store GPU specs (VRAM, memory bandwidth, TDP, price) with a source tag (`curated-*` for the 11 built-in approximations, `llm:<endpoint>` for machine-fetched ones). Link a profile to an endpoint with `hardware_profile_id`; every run of that endpoint then carries a `hardware` block in its stored summary, so reports and comparisons can attribute throughput to the box underneath. Hardware specs can be pulled automatically: `POST /api/hardware/enrich` (or `cli.py hardware enrich`) asks a configured LLM endpoint for a device's specs and price, JSON-schema-validates the reply, and only stores it if it validates — garbage output is rejected with a 502 rather than polluting the table.
+
+**Auth.** Two independent layers:
+- *App auth (optional):* set `INFERENCE_BENCHMARK_API_KEY` and the whole app is gated — API clients send `X-API-Key` or `Authorization: Bearer <key>`; browsers get a `/login` form (constant-time comparison, session cookie, open-redirect guard). `/health` and static assets stay exempt. Unset = open app (previous behaviour).
+- *Endpoint keys:* each endpoint may store an `api_key` used when benchmarking it (Anthropic `x-api-key`, OpenAI `Authorization: Bearer`). Keys are write-only: the API never returns them, only `has_api_key: true/false`.
+
 ## Reports
 
 Reports aggregate stored runs over a window and pick deterministic leaders:
@@ -400,7 +433,7 @@ Percentiles (P50/P95/P99) use NumPy linear interpolation. Requests with missing 
 
 ## Development
 
-Run the test suite (151 tests, all must pass):
+Run the test suite (189 tests, all must pass):
 
 ```bash
 uv run pytest
@@ -445,6 +478,9 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with
 | `tests/test_conformance.py` | 25 | Check validators, suite application, suite runs end-to-end against a local server |
 | `tests/test_metrics.py` | 23 | Outcome classification, goodput/SLO math, saturation detection, warmup exclusion, sweep API, context workloads |
 | `tests/test_pricing.py` | 19 | Price-list parsers, refresh/fallback, lookup matching, cost estimates, pricing API (no network) |
+| `tests/test_anthropic.py` | 11 | Anthropic payload/headers, SSE stream parsing, tool-use reassembly, truncation, non-streaming fallback, provider API roundtrip |
+| `tests/test_auth.py` | 13 | API-key gate (headers, Bearer, login form, session, open-redirect guard, exempt paths) |
+| `tests/test_hardware.py` | 14 | Hardware seeding, LLM enrichment (validated/rejected output), hardware API, endpoint linking |
 
 Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 
@@ -458,15 +494,16 @@ inference-benchmark/
 ├── report.py           # Report aggregation, leaders, LLM judge spot-check, HTML
 ├── workloads.py        # Built-in workload profiles (10)
 ├── cli.py              # Click CLI (run, sweep, workloads, suites, report, export)
-├── database.py         # SQLAlchemy db + create_app factory
-├── models.py           # Endpoint, Result, Workload, BenchmarkRun, Report, ModelPricing
+├── database.py         # SQLAlchemy db + create_app factory (idempotent migrations)
+├── models.py           # Endpoint, Result, Workload, BenchmarkRun, Report, ModelPricing, HardwareProfile
+├── hardware.py         # Hardware profiles: built-in curations + LLM enrichment (schema-validated)
 ├── pricing.py          # Auto-built price table (OpenRouter/LiteLLM) + cost estimates
 ├── main.py             # Dev server entrypoint
 ├── pyproject.toml      # Project config + dependencies
 ├── uv.lock             # Locked dependency versions
 ├── static/             # CSS + JS assets
 │   ├── style.css
-│   ├── index.js        # Console (run, sweep, conformance)
+│   ├── index.js        # Console (run, sweep, conformance, hardware)
 │   ├── results.js      # Run history + detail + comparison
 │   └── reports.js      # Report browser
 ├── templates/
@@ -482,7 +519,10 @@ inference-benchmark/
     ├── test_report.py         # Report pipeline against a local server
     ├── test_conformance.py    # Validators + suite runs end-to-end
     ├── test_metrics.py        # Goodput/SLO, outcomes, warmup, sweeps
-    └── test_pricing.py        # Parsers, refresh, lookup, cost estimates
+    ├── test_pricing.py        # Parsers, refresh, lookup, cost estimates
+    ├── test_anthropic.py      # Anthropic Messages API streaming/payload tests
+    ├── test_auth.py           # Optional API-key authentication
+    └── test_hardware.py       # Hardware profiles + LLM enrichment
 ```
 
 ## Troubleshooting

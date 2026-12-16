@@ -19,6 +19,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from typing import Any
 
 import aiohttp
@@ -247,6 +248,106 @@ class BenchmarkEngine:
                 payload["tool_choice"] = tool_choice
         return payload
 
+    # Anthropic Messages API mapping -------------------------------------
+
+    ANTHROPIC_VERSION = "2023-06-01"
+    ANTHROPIC_DEFAULT_MAX_TOKENS = 1024  # the API requires max_tokens
+    ANTHROPIC_STOP_MAP = {
+        "end_turn": "stop",
+        "max_tokens": "length",
+        "tool_use": "tool_calls",
+        "stop_sequence": "stop",
+    }
+
+    @staticmethod
+    def _to_anthropic_tools(tools: list[dict]) -> list[dict]:
+        """Convert OpenAI-style tool defs to Anthropic input_schema form."""
+        converted = []
+        for tool in tools:
+            fn = tool.get("function") or {}
+            entry = {"name": fn.get("name") or tool.get("name")}
+            if fn.get("description") or tool.get("description"):
+                entry["description"] = fn.get("description") or tool.get("description")
+            schema = fn.get("parameters") or tool.get("input_schema")
+            if schema:
+                entry["input_schema"] = schema
+            converted.append(entry)
+        return converted
+
+    @staticmethod
+    def _to_anthropic_tool_choice(tool_choice: str | dict) -> dict[str, Any]:
+        if isinstance(tool_choice, dict):
+            return tool_choice
+        if tool_choice == "required":
+            return {"type": "any"}
+        if tool_choice == "auto":
+            return {"type": "auto"}
+        return {"type": "tool", "name": tool_choice}
+
+    @classmethod
+    def _build_anthropic_payload(
+        cls,
+        model: str,
+        prompt: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tools: list[dict] | None = None,
+        tool_choice: str | dict | None = None,
+    ) -> dict[str, Any]:
+        """Build an Anthropic Messages API streaming request body."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_tokens or cls.ANTHROPIC_DEFAULT_MAX_TOKENS,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        }
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if tools:
+            payload["tools"] = cls._to_anthropic_tools(tools)
+            if tool_choice is not None:
+                payload["tool_choice"] = cls._to_anthropic_tool_choice(tool_choice)
+        return payload
+
+    @staticmethod
+    def _request_headers(provider: str, api_key: str | None) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if provider == "anthropic":
+            headers["anthropic-version"] = BenchmarkEngine.ANTHROPIC_VERSION
+            if api_key:
+                headers["x-api-key"] = api_key
+        elif api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    @staticmethod
+    def _process_anthropic_event(
+        obj: dict[str, Any],
+        mark_token: Callable[[], None],
+        content_parts: list[str],
+        tool_calls_acc: dict[int, dict[str, Any]],
+    ) -> None:
+        """Handle content_block_start / content_block_delta SSE events."""
+        event_type = obj.get("type")
+        if event_type == "content_block_start":
+            block = obj.get("content_block") or {}
+            if block.get("type") == "tool_use":
+                idx = obj.get("index", 0)
+                tool_calls_acc.setdefault(
+                    idx, {"id": block.get("id"), "name": block.get("name"), "arguments": ""}
+                )
+        elif event_type == "content_block_delta":
+            delta = obj.get("delta") or {}
+            delta_type = delta.get("type")
+            if delta_type == "text_delta" and delta.get("text"):
+                mark_token()
+                content_parts.append(delta["text"])
+            elif delta_type == "input_json_delta" and delta.get("partial_json"):
+                idx = obj.get("index", 0)
+                acc = tool_calls_acc.setdefault(idx, {"id": None, "name": None, "arguments": ""})
+                acc["arguments"] += delta["partial_json"]
+                mark_token()
+
     async def _single_request(
         self,
         session: aiohttp.ClientSession,
@@ -258,8 +359,15 @@ class BenchmarkEngine:
         max_tokens: int | None = None,
         tools: list[dict] | None = None,
         tool_choice: str | dict | None = None,
+        provider: str = "openai",
+        api_key: str | None = None,
     ) -> dict[str, Any]:
-        """Send a single streaming chat request and measure TTFT, ITL, latency."""
+        """Send a single streaming request and measure TTFT, ITL, latency.
+
+        ``provider`` is ``openai`` (chat completions, default) or ``anthropic``
+        (Messages API). Anthropic SSE events are parsed natively; tool-use
+        fragments are reassembled into the same shape as OpenAI tool calls.
+        """
         start_time = time.perf_counter()
         ttft: float | None = None
         last_token_time: float | None = None
@@ -293,6 +401,27 @@ class BenchmarkEngine:
                 obj = json.loads(data)
             except json.JSONDecodeError:
                 return
+
+            if provider == "anthropic":
+                self._process_anthropic_event(obj, mark_token, content_parts, tool_calls_acc)
+                event_type = obj.get("type")
+                if event_type == "message_start":
+                    msg_usage = (obj.get("message") or {}).get("usage") or {}
+                    if msg_usage.get("input_tokens") is not None:
+                        usage = {
+                            "prompt_tokens": msg_usage["input_tokens"],
+                            "completion_tokens": usage.get("completion_tokens") if usage else None,
+                        }
+                elif event_type == "message_delta":
+                    stop = (obj.get("delta") or {}).get("stop_reason")
+                    if stop:
+                        finish_reason = self.ANTHROPIC_STOP_MAP.get(stop, stop)
+                    delta_usage = obj.get("usage") or {}
+                    if delta_usage.get("output_tokens") is not None:
+                        usage = usage or {}
+                        usage["completion_tokens"] = delta_usage["output_tokens"]
+                return
+
             chunk_usage = obj.get("usage")
             if isinstance(chunk_usage, dict) and chunk_usage:
                 usage = chunk_usage
@@ -322,10 +451,45 @@ class BenchmarkEngine:
                         acc["arguments"] += fn["arguments"]
                     mark_token()
 
+        def process_anthropic_json(body: dict) -> None:
+            """Handle a non-streaming Anthropic Messages response body."""
+            nonlocal usage, finish_reason, ttft
+            body_usage = body.get("usage") or {}
+            if body_usage.get("input_tokens") is not None:
+                usage = {
+                    "prompt_tokens": body_usage.get("input_tokens"),
+                    "completion_tokens": body_usage.get("output_tokens"),
+                }
+            stop = body.get("stop_reason")
+            if stop:
+                finish_reason = self.ANTHROPIC_STOP_MAP.get(stop, stop)
+            for block in body.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and block.get("text"):
+                    content_parts.append(block["text"])
+                elif block.get("type") == "tool_use":
+                    tool_calls_acc[len(tool_calls_acc)] = {
+                        "id": block.get("id"),
+                        "name": block.get("name"),
+                        "arguments": json.dumps(block.get("input") or {}),
+                    }
+            if content_parts or tool_calls_acc:
+                ttft = (time.perf_counter() - start_time) * 1000.0
+
         try:
+            if provider == "anthropic":
+                payload = self._build_anthropic_payload(
+                    model, prompt, temperature, max_tokens, tools, tool_choice
+                )
+            else:
+                payload = self._build_payload(
+                    model, prompt, temperature, max_tokens, tools, tool_choice
+                )
             async with session.post(
                 url,
-                json=self._build_payload(model, prompt, temperature, max_tokens, tools, tool_choice),
+                json=payload,
+                headers=self._request_headers(provider, api_key),
             ) as resp:
                 if resp.status != 200:
                     error = f"HTTP {resp.status}: {await resp.text()}"
@@ -338,27 +502,30 @@ class BenchmarkEngine:
                         except (json.JSONDecodeError, ValueError):
                             body = None
                         if isinstance(body, dict):
-                            body_usage = body.get("usage")
-                            if isinstance(body_usage, dict):
-                                usage = body_usage
-                            choices = body.get("choices") or []
-                            if choices and isinstance(choices[0], dict):
-                                message = choices[0].get("message") or {}
-                                finish_reason = choices[0].get("finish_reason") or finish_reason
-                                content = message.get("content")
-                                if content:
-                                    ttft = (time.perf_counter() - start_time) * 1000.0
-                                    content_parts.append(content)
-                                for tc in message.get("tool_calls") or []:
-                                    if isinstance(tc, dict):
-                                        fn = tc.get("function") or {}
-                                        tool_calls_acc[len(tool_calls_acc)] = {
-                                            "id": tc.get("id"),
-                                            "name": fn.get("name"),
-                                            "arguments": fn.get("arguments") or "",
-                                        }
-                                if (content or tool_calls_acc) and ttft is None:
-                                    ttft = (time.perf_counter() - start_time) * 1000.0
+                            if provider == "anthropic":
+                                process_anthropic_json(body)
+                            else:
+                                body_usage = body.get("usage")
+                                if isinstance(body_usage, dict):
+                                    usage = body_usage
+                                choices = body.get("choices") or []
+                                if choices and isinstance(choices[0], dict):
+                                    message = choices[0].get("message") or {}
+                                    finish_reason = choices[0].get("finish_reason") or finish_reason
+                                    content = message.get("content")
+                                    if content:
+                                        ttft = (time.perf_counter() - start_time) * 1000.0
+                                        content_parts.append(content)
+                                    for tc in message.get("tool_calls") or []:
+                                        if isinstance(tc, dict):
+                                            fn = tc.get("function") or {}
+                                            tool_calls_acc[len(tool_calls_acc)] = {
+                                                "id": tc.get("id"),
+                                                "name": fn.get("name"),
+                                                "arguments": fn.get("arguments") or "",
+                                            }
+                                    if (content or tool_calls_acc) and ttft is None:
+                                        ttft = (time.perf_counter() - start_time) * 1000.0
                     else:
                         buffer = b""
                         async for chunk in resp.content:
@@ -434,13 +601,15 @@ class BenchmarkEngine:
         tool_choice: str | dict | None = None,
         warmup: int = 2,
         slo: dict[str, float] | None = None,
+        provider: str = "openai",
+        api_key: str | None = None,
     ) -> BenchmarkResult:
         """Run a benchmark with N concurrent requests against an endpoint.
 
         Args:
             endpoint_name: Name of the endpoint being benchmarked.
             endpoint_url: URL of the LLM endpoint (OpenAI-compatible
-                ``/v1/chat/completions``).
+                ``/v1/chat/completions`` or Anthropic ``/v1/messages``).
             model_name: Name of the model to use.
             prompt: The prompt to send for inference.
             num_requests: Number of requests to make.
@@ -485,6 +654,8 @@ class BenchmarkEngine:
                         max_tokens,
                         tools,
                         tool_choice,
+                        provider,
+                        api_key,
                     )
                     if r["success"]:
                         break
@@ -500,7 +671,15 @@ class BenchmarkEngine:
             # polluted by cold-start effects.
             for w in range(result.warmup_requests):
                 await self._single_request(
-                    session, endpoint_url, model_name, prompt, -1 - w, temperature, max_tokens
+                    session,
+                    endpoint_url,
+                    model_name,
+                    prompt,
+                    -1 - w,
+                    temperature,
+                    max_tokens,
+                    provider=provider,
+                    api_key=api_key,
                 )
             wall_start = time.perf_counter()
             tasks = [bounded_request(session, i) for i in range(num_requests)]
@@ -546,6 +725,8 @@ class BenchmarkEngine:
         tool_choice: str | dict | None = None,
         warmup: int = 2,
         slo: dict[str, float] | None = None,
+        provider: str = "openai",
+        api_key: str | None = None,
     ) -> BenchmarkResult:
         """Synchronous wrapper around run_single_benchmark.
 
@@ -562,6 +743,8 @@ class BenchmarkEngine:
             tool_choice: Optional tool-choice control.
             warmup: Requests excluded from metrics, sent before profiling.
             slo: Optional SLO config for goodput.
+            provider: "openai" (default) or "anthropic".
+            api_key: Optional API key for the endpoint.
 
         Returns:
             BenchmarkResult containing all measurements.
@@ -580,6 +763,8 @@ class BenchmarkEngine:
                 tool_choice=tool_choice,
                 warmup=warmup,
                 slo=slo,
+                provider=provider,
+                api_key=api_key,
             )
         )
 
@@ -636,6 +821,8 @@ def run_sweep(
     slo: dict[str, float] | None = None,
     tools: list[dict] | None = None,
     tool_choice: str | dict | None = None,
+    provider: str = "openai",
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Run the same workload at ascending concurrency levels.
 
@@ -658,6 +845,8 @@ def run_sweep(
             tool_choice=tool_choice,
             warmup=warmup,
             slo=slo,
+            provider=provider,
+            api_key=api_key,
         )
         level_results.append(
             {"concurrency": concurrency, "result": result, "summary": result.summary()}
