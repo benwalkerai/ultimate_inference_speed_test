@@ -1,57 +1,111 @@
-"""Database models and application factory for the inference benchmark."""
+"""Application factory and database setup for the inference benchmark."""
 
 import os
-from datetime import datetime
-from typing import Any
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
 
 db = SQLAlchemy()  # type: ignore
 
 
-class BenchmarkResult(db.Model):  # type: ignore
-    """Database model for storing benchmark results."""
+def _ensure_result_run_id() -> None:
+    """Add columns missing from databases created before runs/conformance existed.
 
-    __tablename__ = "benchmark_results"
+    db.create_all() only creates missing tables, never alters existing ones,
+    so older SQLite files need a manual ALTER. Idempotent.
+    """
+    inspector = inspect(db.engine)
+    if "results" not in inspector.get_table_names():
+        return
+    columns = {col["name"] for col in inspector.get_columns("results")}
+    if "run_id" not in columns:
+        db.session.execute(text("ALTER TABLE results ADD COLUMN run_id INTEGER"))
+        db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_results_run_id ON results (run_id)"))
+        db.session.commit()
+    if "conformance_passed" not in columns:
+        db.session.execute(text("ALTER TABLE results ADD COLUMN conformance_passed BOOLEAN"))
+        db.session.execute(text("ALTER TABLE results ADD COLUMN conformance_detail TEXT"))
+        db.session.commit()
+    if "outcome" not in columns:
+        db.session.execute(text("ALTER TABLE results ADD COLUMN outcome VARCHAR(30)"))
+        db.session.commit()
 
-    id: int = db.Column(db.Integer, primary_key=True)
-    endpoint_name: str = db.Column(db.String(100), nullable=False)
-    endpoint_url: str = db.Column(db.String(500), nullable=False)
-    model_name: str = db.Column(db.String(100), nullable=False)
-    prompt: str = db.Column(db.Text, nullable=False)
-    ttft_ms: float | None = db.Column(db.Float, nullable=True)
-    latency_ms: float | None = db.Column(db.Float, nullable=True)
-    tokens_generated: int | None = db.Column(db.Integer, nullable=True)
-    tokens_per_second: float | None = db.Column(db.Float, nullable=True)
-    input_tokens: int | None = db.Column(db.Integer, nullable=True)
-    output_tokens: int | None = db.Column(db.Integer, nullable=True)
-    success: bool = db.Column(db.Boolean, default=False, nullable=False)
-    created_at: datetime = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
-    def to_dict(self) -> dict[str, Any]:
-        """Convert the model instance to a dictionary."""
-        return {
-            "id": self.id,
-            "endpoint_name": self.endpoint_name,
-            "endpoint_url": self.endpoint_url,
-            "model_name": self.model_name,
-            "prompt": self.prompt,
-            "ttft_ms": self.ttft_ms,
-            "latency_ms": self.latency_ms,
-            "tokens_generated": self.tokens_generated,
-            "tokens_per_second": self.tokens_per_second,
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "success": self.success,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-        }
+def _ensure_endpoint_columns() -> None:
+    """Add provider/api_key/hardware_profile_id to pre-existing endpoints tables."""
+    inspector = inspect(db.engine)
+    if "endpoints" not in inspector.get_table_names():
+        return
+    columns = {col["name"] for col in inspector.get_columns("endpoints")}
+    if "provider" not in columns:
+        db.session.execute(
+            text("ALTER TABLE endpoints ADD COLUMN provider VARCHAR(20) NOT NULL DEFAULT 'openai'")
+        )
+        db.session.commit()
+    if "api_key" not in columns:
+        db.session.execute(text("ALTER TABLE endpoints ADD COLUMN api_key VARCHAR(500)"))
+        db.session.commit()
+    if "hardware_profile_id" not in columns:
+        db.session.execute(
+            text("ALTER TABLE endpoints ADD COLUMN hardware_profile_id INTEGER REFERENCES hardware_profiles (id)")
+        )
+        db.session.commit()
+
+
+def _ensure_hardware_columns() -> None:
+    """Add system-spec columns (device_type/cpu/ram/storage) to hardware_profiles."""
+    inspector = inspect(db.engine)
+    if "hardware_profiles" not in inspector.get_table_names():
+        return
+    columns = {col["name"] for col in inspector.get_columns("hardware_profiles")}
+    additions = {
+        "device_type": "VARCHAR(20) NOT NULL DEFAULT 'gpu'",
+        "cpu_model": "VARCHAR(120)",
+        "cpu_cores": "INTEGER",
+        "ram_gb": "FLOAT",
+        "ram_type": "VARCHAR(40)",
+        "storage_gb": "FLOAT",
+        "storage_type": "VARCHAR(40)",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            db.session.execute(text(f"ALTER TABLE hardware_profiles ADD COLUMN {name} {ddl}"))
+            db.session.commit()
+
+
+def seed_hardware() -> None:
+    """Insert built-in hardware profiles that do not exist yet. Idempotent."""
+    from hardware import seed_hardware as _seed
+
+    _seed()
+
+
+def seed_workloads() -> None:
+    """Insert built-in workload profiles that do not exist yet. Idempotent."""
+    from models import Workload
+    from workloads import BUILTIN_WORKLOADS
+
+    existing = {w.name for w in Workload.query.all()}
+    added = 0
+    for spec in BUILTIN_WORKLOADS:
+        if spec["name"] not in existing:
+            db.session.add(Workload(is_builtin=True, **spec))
+            added += 1
+    if added:
+        db.session.commit()
+
+
+# Backwards-compatible private alias
+_seed_workloads = seed_workloads
 
 
 def create_app() -> Flask:
     """Flask application factory.
 
-    Creates and configures the Flask application with database settings.
+    Creates and configures the Flask application with database settings,
+    creates any missing tables, migrates the results table if needed, and
+    seeds the built-in workload profiles.
     """
     app = Flask(__name__)
 
@@ -62,8 +116,16 @@ def create_app() -> Flask:
 
     db.init_app(app)
 
+    # Register all models so create_all() sees every table.
+    import models  # noqa: F401  # pylint: disable=unused-import
+
     with app.app_context():
         db.create_all()
+        _ensure_result_run_id()
+        _ensure_endpoint_columns()
+        _ensure_hardware_columns()
+        _seed_workloads()
+        seed_hardware()
 
     return app
 
