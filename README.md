@@ -37,6 +37,20 @@ source .venv/bin/activate
 
 `uv` is required. Install it from https://github.com/astral-sh/uv if you don't have it.
 
+## Docker
+
+A production-shaped image (uv-frozen deps, gunicorn, non-root user, healthcheck) is included:
+
+```bash
+cd inference-benchmark
+docker compose up -d --build     # serves on http://localhost:5000
+```
+
+- Data persists in the `benchmark-data` volume at `/data/benchmark.db`.
+- `extra_hosts` maps `host.docker.internal` to the Docker host, so endpoints running on the same machine can be benchmarked via `http://host.docker.internal:<port>`.
+- To gate the app behind an API key, set `INFERENCE_BENCHMARK_API_KEY` in the compose environment (see the commented entry).
+- Plain `docker build`/`docker run -p 5000:5000 .` works too; `DATABASE_URL` defaults to `sqlite:////data/benchmark.db` inside the image.
+
 ## Configuration
 
 Configuration is read from environment variables and, for the CLI, an optional JSON config file.
