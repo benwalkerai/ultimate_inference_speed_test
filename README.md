@@ -9,7 +9,7 @@ Benchmark and compare LLM inference endpoints. Measure time-to-first-token (TTFT
 - **Conformance suites** — deterministic validation of what models actually *produce*: JSON-schema conformance, tool selection + argument validity, negative tool-call tests, format constraints. Scores per run and per request.
 - **Goodput & SLOs** — requests-per-second that meet configured TTFT/ITL targets, concurrency sweeps that find the saturation point and best operating point.
 - **Hardware-oriented metrics** — decode tok/s (generation speed), prefill tok/s (prompt-processing speed), aggregate throughput under concurrency, all with p50/p95/p99.
-- **Hardware profiles** — attach GPU specs (VRAM, bandwidth, TDP, price) to endpoints; built-in curated profiles for common accelerators, plus LLM-powered enrichment (`POST /api/hardware/enrich`) that schema-validates machine-returned specs before storing them.
+- **Hardware profiles & smart lookup** — attach GPU *or full-system* specs (CPU, RAM, SSD, VRAM, bandwidth, TDP, price) to endpoints; curated profiles (incl. NVIDIA DGX Spark), keyless web lookup (`POST /api/hardware/lookup`, Wikipedia-grounded), LLM-grounded enrichment, and manual entry for your own machines — every machine-generated profile is JSON-schema-validated before storage.
 - **API-key auth** — optional gate for the whole app (`INFERENCE_BENCHMARK_API_KEY`); per-endpoint API keys for authenticated upstreams (Anthropic `x-api-key`, OpenAI `Authorization: Bearer`). Keys are never echoed back by the API.
 - **Cost estimates** — auto-built pricing table (OpenRouter primary, LiteLLM fallback) gives every run an estimated USD cost.
 - **Run history** — every benchmark is a stored `BenchmarkRun` grouping its per-request results; compare the latest run per endpoint × workload.
@@ -18,7 +18,7 @@ Benchmark and compare LLM inference endpoints. Measure time-to-first-token (TTFT
 - **REST API** — create endpoints/workloads, run benchmarks, list/fetch runs and results, generate reports.
 - **CLI** — `run`, `sweep`, `workloads`, `list-results`, `export`, `price`, `hardware`, and `report generate/list` commands for scripting and CI.
 - **Persistence** — SQLite (or any SQLAlchemy-backed DB) stores endpoints, workloads, runs, per-request results, hardware profiles, pricing, and reports.
-- **Tests + CI** — 189 tests (unit + integration, incl. SSE-parsing, Anthropic-streaming, auth, and report-pipeline tests against real local servers) run on every push via GitHub Actions.
+- **Tests + CI** — 205 tests (unit + integration, incl. SSE-parsing, Anthropic-streaming, auth, hardware lookup, and report-pipeline tests against real local servers) run on every push via GitHub Actions.
 
 ## Install
 
@@ -191,8 +191,17 @@ List stored hardware profiles and enrich them via an LLM endpoint (see [Provider
 ```bash
 uv run python cli.py hardware list
 
-# Ask a configured LLM endpoint for specs/price; the reply is schema-validated
+# Smart lookup: keyless web search, optionally grounded through an LLM endpoint
+uv run python cli.py hardware lookup "NVIDIA DGX Spark"
+uv run python cli.py hardware lookup "Ryzen AI Max+ 395" --llm-endpoint my-judge --save
+
+# Ask a configured LLM endpoint for specs/price (web-grounded, schema-validated)
 uv run python cli.py hardware enrich "NVIDIA H200 141GB" --llm-endpoint my-judge
+
+# Manual entry — e.g. your own laptop
+uv run python cli.py hardware add --name "My laptop" --device-type laptop \
+  --cpu-model "Intel Core i9-14900HX" --cpu-cores 24 --ram-gb 64 --ram-type DDR5-5600 \
+  --storage-gb 2000 --storage-type "NVMe SSD" --vram-gb 16 --bandwidth-gbps 720 --tdp-w 150
 ```
 
 ### `report`
@@ -222,7 +231,9 @@ Base path: `/api`
 | `GET` | `/api/endpoints` | List all configured endpoints |
 | `POST` | `/api/endpoints` | Create an endpoint (`name`, `url`, `model_name`, optional `provider`, `api_key`, `hardware_profile_id`) |
 | `GET` | `/api/hardware` | List hardware profiles (built-in + LLM-enriched) |
-| `POST` | `/api/hardware/enrich` | Fetch specs/price for a device via an LLM endpoint (`name`, `llm_endpoint_name`); schema-validated before storage |
+| `POST` | `/api/hardware` | Create/update a hardware profile from user-supplied specs (`name` + any of device_type/cpu/ram/storage/vram/bandwidth/tdp/price/notes) |
+| `POST` | `/api/hardware/lookup` | Smart lookup: keyless web search (`query`), optionally grounded through an LLM endpoint (`llm_endpoint_name`); returns snippets + schema-validated draft (not stored) |
+| `POST` | `/api/hardware/enrich` | Fetch specs/price for a device via web-lookup + LLM grounding (`name`, `llm_endpoint_name`); schema-validated before storage |
 | `GET` | `/api/workloads` | List workload profiles (built-in + custom) |
 | `POST` | `/api/workloads` | Create a custom workload (`name`, `prompt`, `category`) |
 | `GET` | `/api/conformance/suites` | List built-in conformance suites |
@@ -387,7 +398,12 @@ Batch/cache/discounted tiers are not modelled.
 
 **Anthropic support.** Endpoints carry a `provider` field (`openai` — the default — or `anthropic`). Anthropic endpoints speak the native Messages API: `x-api-key` + `anthropic-version` headers, `max_tokens` required (defaults to 1024), OpenAI-style tools converted to Anthropic `input_schema` tools, and SSE events (`content_block_delta`, `message_delta` usage, `stop_reason`) parsed natively — including `tool_use` blocks (reassembled into the same `tool_calls` shape as OpenAI) and `max_tokens` stop reasons classified as `truncated`. Servers that ignore `stream: true` and return a JSON body are handled too.
 
-**Hardware profiles.** `HardwareProfile` rows store GPU specs (VRAM, memory bandwidth, TDP, price) with a source tag (`curated-*` for the 11 built-in approximations, `llm:<endpoint>` for machine-fetched ones). Link a profile to an endpoint with `hardware_profile_id`; every run of that endpoint then carries a `hardware` block in its stored summary, so reports and comparisons can attribute throughput to the box underneath. Hardware specs can be pulled automatically: `POST /api/hardware/enrich` (or `cli.py hardware enrich`) asks a configured LLM endpoint for a device's specs and price, JSON-schema-validates the reply, and only stores it if it validates — garbage output is rejected with a 502 rather than polluting the table.
+**Hardware profiles.** `HardwareProfile` rows store specs for GPUs *and whole machines* — `device_type` (`gpu`/`system`/`laptop`/`workstation`), CPU model/cores, RAM size/type, storage, VRAM, memory bandwidth, TDP, and price — with a provenance tag (`curated-*`, `manual`, `web+llm:<endpoint>`, `llm:<endpoint>`). Link a profile to an endpoint with `hardware_profile_id`; every run of that endpoint then carries a `hardware` block in its stored summary, so reports and comparisons can attribute throughput to the box underneath.
+
+Getting specs in, three ways:
+- **Curated seeds** — 12 built-in profiles (datacenter GPUs plus the NVIDIA DGX Spark, sourced from NVIDIA's spec page).
+- **Smart lookup** — `POST /api/hardware/lookup` (or `cli.py hardware lookup`) runs a keyless web search (Wikipedia search API) and, when you supply an LLM endpoint, grounds the answer through it; the result is a JSON-schema-validated *draft* you review before saving. `POST /api/hardware/enrich` / `cli.py hardware enrich` do the same and store directly. Garbage output is rejected (502), never stored.
+- **Manual** — `POST /api/hardware` (console form, CLI `hardware add`) for machines you know best, e.g. your own laptop: fill CPU/RAM/SSD/GPU fields and save as `source='manual'`, `verified=True`.
 
 **Auth.** Two independent layers:
 - *App auth (optional):* set `INFERENCE_BENCHMARK_API_KEY` and the whole app is gated — API clients send `X-API-Key` or `Authorization: Bearer <key>`; browsers get a `/login` form (constant-time comparison, session cookie, open-redirect guard). `/health` and static assets stay exempt. Unset = open app (previous behaviour).
@@ -447,7 +463,7 @@ Percentiles (P50/P95/P99) use NumPy linear interpolation. Requests with missing 
 
 ## Development
 
-Run the test suite (189 tests, all must pass):
+Run the test suite (205 tests, all must pass):
 
 ```bash
 uv run pytest
@@ -494,7 +510,7 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs ruff, mypy, and pytest with
 | `tests/test_pricing.py` | 19 | Price-list parsers, refresh/fallback, lookup matching, cost estimates, pricing API (no network) |
 | `tests/test_anthropic.py` | 11 | Anthropic payload/headers, SSE stream parsing, tool-use reassembly, truncation, non-streaming fallback, provider API roundtrip |
 | `tests/test_auth.py` | 13 | API-key gate (headers, Bearer, login form, session, open-redirect guard, exempt paths) |
-| `tests/test_hardware.py` | 14 | Hardware seeding, LLM enrichment (validated/rejected output), hardware API, endpoint linking |
+| `tests/test_hardware.py` | 30 | Hardware seeding (incl. DGX Spark), web-search parsing, smart lookup grounding, manual/lookup APIs, enrichment validation, endpoint linking |
 
 Coverage target: **80%+** on `benchmark.py` (achieved: **87%**).
 

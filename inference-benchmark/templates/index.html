@@ -99,7 +99,115 @@
 
         <div class="card">
             <div class="section-header">
-                <h2>3 · Parameters</h2>
+                <h2>3 · Hardware</h2>
+                <div>
+                    <button class="btn-primary" onclick="loadHardware()">Refresh</button>
+                </div>
+            </div>
+            <p class="muted small">Smart lookup searches the web (no API key needed) and can be grounded through an LLM endpoint. Whole machines (laptops, mini-PCs) can be added manually with CPU/RAM/SSD/GPU specs.</p>
+            <div class="row">
+                <div class="form-group" style="flex:2">
+                    <label for="hwQuery">Hardware name</label>
+                    <input id="hwQuery" placeholder="e.g. NVIDIA DGX Spark, Ryzen AI Max+ 395">
+                </div>
+                <div class="form-group" style="flex:2">
+                    <label for="hwLlm">Ground with LLM endpoint (optional)</label>
+                    <select id="hwLlm">
+                        <option value="">Web search only</option>
+                    </select>
+                </div>
+                <div class="form-group" style="display:flex;align-items:end">
+                    <button class="btn-primary" onclick="lookupHardware()">Look up</button>
+                </div>
+            </div>
+            <div id="hwLookupResult"></div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Name</th>
+                        <th>Type</th>
+                        <th>Specs</th>
+                        <th>Price</th>
+                        <th>Source</th>
+                    </tr>
+                </thead>
+                <tbody id="hardwareTable"></tbody>
+            </table>
+            <details style="margin-top:12px">
+                <summary class="muted small">Add / edit hardware manually (e.g. your own laptop)</summary>
+                <div class="row" style="margin-top:8px">
+                    <div class="form-group">
+                        <label for="hwName">Name</label>
+                        <input id="hwName" placeholder="My laptop — RTX 4090">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwType">Type</label>
+                        <select id="hwType">
+                            <option value="gpu">GPU</option>
+                            <option value="system">System</option>
+                            <option value="laptop">Laptop</option>
+                            <option value="workstation">Workstation</option>
+                            <option value="other">Other</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="hwCpu">CPU model</label>
+                        <input id="hwCpu" placeholder="Intel Core i9-14900HX">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwCpuCores">CPU cores</label>
+                        <input type="number" id="hwCpuCores" placeholder="24">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwRam">RAM (GB)</label>
+                        <input type="number" id="hwRam" placeholder="64">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwRamType">RAM type</label>
+                        <input id="hwRamType" placeholder="DDR5-5600">
+                    </div>
+                </div>
+                <div class="row">
+                    <div class="form-group">
+                        <label for="hwStorage">Storage (GB)</label>
+                        <input type="number" id="hwStorage" placeholder="2000">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwStorageType">Storage type</label>
+                        <input id="hwStorageType" placeholder="NVMe SSD">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwVram">GPU VRAM (GB)</label>
+                        <input type="number" id="hwVram" placeholder="16">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwBandwidth">Memory bandwidth (GB/s)</label>
+                        <input type="number" id="hwBandwidth" placeholder="720">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwTdp">TDP (W)</label>
+                        <input type="number" id="hwTdp" placeholder="150">
+                    </div>
+                    <div class="form-group">
+                        <label for="hwPrice">Price (USD)</label>
+                        <input type="number" id="hwPrice" placeholder="optional">
+                    </div>
+                </div>
+                <div class="row">
+                    <div class="form-group" style="flex:1">
+                        <label for="hwNotes">Notes</label>
+                        <input id="hwNotes" placeholder="anything worth remembering">
+                    </div>
+                    <div class="form-group" style="display:flex;align-items:end">
+                        <button class="btn-primary" onclick="saveHardwareManual()">Save hardware</button>
+                    </div>
+                </div>
+            </details>
+        </div>
+
+        <div class="card">
+            <div class="section-header">
+                <h2>4 · Parameters</h2>
             </div>
             <div class="row">
                 <div class="form-group">

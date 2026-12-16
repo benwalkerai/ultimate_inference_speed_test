@@ -52,12 +52,24 @@ class Endpoint(db.Model):  # type: ignore
 
 
 class HardwareProfile(db.Model):  # type: ignore
-    """Hardware behind an endpoint (GPU specs + price) for cost normalisation."""
+    """Hardware behind an endpoint (GPU/system specs + price) for cost normalisation.
+
+    GPU accelerators use ``device_type='gpu'`` with the vram/bandwidth fields;
+    whole machines (laptops, mini-PCs, DGX-class systems) additionally carry
+    ``device_type='system'|'laptop'`` plus cpu/ram/storage fields.
+    """
 
     __tablename__ = "hardware_profiles"
 
     id: int = db.Column(db.Integer, primary_key=True)  # type: ignore
     name: str = db.Column(db.String(200), nullable=False, unique=True)  # type: ignore
+    device_type: str = db.Column(db.String(20), nullable=False, default="gpu")  # type: ignore
+    cpu_model: str | None = db.Column(db.String(120), nullable=True)  # type: ignore
+    cpu_cores: int | None = db.Column(db.Integer, nullable=True)  # type: ignore
+    ram_gb: float | None = db.Column(db.Float, nullable=True)  # type: ignore
+    ram_type: str | None = db.Column(db.String(40), nullable=True)  # type: ignore
+    storage_gb: float | None = db.Column(db.Float, nullable=True)  # type: ignore
+    storage_type: str | None = db.Column(db.String(40), nullable=True)  # type: ignore
     vram_gb: float | None = db.Column(db.Float, nullable=True)  # type: ignore
     memory_bandwidth_gbps: float | None = db.Column(db.Float, nullable=True)  # type: ignore
     tdp_w: float | None = db.Column(db.Float, nullable=True)  # type: ignore
@@ -71,6 +83,13 @@ class HardwareProfile(db.Model):  # type: ignore
         return {
             "id": self.id,
             "name": self.name,
+            "device_type": self.device_type,
+            "cpu_model": self.cpu_model,
+            "cpu_cores": self.cpu_cores,
+            "ram_gb": self.ram_gb,
+            "ram_type": self.ram_type,
+            "storage_gb": self.storage_gb,
+            "storage_type": self.storage_type,
             "vram_gb": self.vram_gb,
             "memory_bandwidth_gbps": self.memory_bandwidth_gbps,
             "tdp_w": self.tdp_w,

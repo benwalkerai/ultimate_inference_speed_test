@@ -143,7 +143,7 @@ class TestEnrichFromLLM:
         data = enrich_from_llm("NVIDIA H200 141GB", url, "claude-judge", provider="anthropic")
         assert data["vram_gb"] == 141
         # anthropic path appends /v1/messages and sends the version header
-        assert srv["app"]["last_request"]["max_tokens"] == 512
+        assert srv["app"]["last_request"]["max_tokens"] == 700
 
     def test_markdown_fences_stripped(self, llm_server):
         srv = llm_server(f"```json\n{VALID_PROFILE_JSON}\n```")
@@ -175,7 +175,8 @@ class TestEnrichFromLLM:
 
 
 class TestHardwareAPI:
-    def test_enrich_endpoint_creates_profile(self, client, llm_server, test_app):
+    def test_enrich_endpoint_creates_profile(self, client, llm_server, test_app, monkeypatch):
+        monkeypatch.setattr(hardware, "web_search_hardware", lambda q, **kw: [])
         srv = llm_server(VALID_PROFILE_JSON)
         with test_app.app_context():
             from database import db
@@ -212,7 +213,8 @@ class TestHardwareAPI:
         )
         assert res.status_code == 404
 
-    def test_enrich_invalid_llm_output_502(self, client, llm_server, test_app):
+    def test_enrich_invalid_llm_output_502(self, client, llm_server, test_app, monkeypatch):
+        monkeypatch.setattr(hardware, "web_search_hardware", lambda q, **kw: [])
         srv = llm_server("not json at all")
         with test_app.app_context():
             from database import db
@@ -261,3 +263,208 @@ class TestHardwareAPI:
             },
         )
         assert res.status_code == 400
+
+
+class TestSmartLookup:
+    def test_seed_includes_dgx_spark(self, client):
+        rows = client.get("/api/hardware").get_json()["hardware"]
+        spark = next(r for r in rows if r["name"] == "NVIDIA DGX Spark")
+        assert spark["device_type"] == "system"
+        assert spark["cpu_cores"] == 20
+        assert spark["ram_gb"] == 128
+        assert spark["memory_bandwidth_gbps"] == 273
+        assert spark["tdp_w"] == 140
+        assert spark["verified"] is True
+        assert spark["source"] == "curated-nvidia-specs-2026-12"
+
+    def test_web_search_parses_wikipedia(self, monkeypatch):
+        payload = json.dumps(
+            {
+                "query": {
+                    "pages": {
+                        "1": {
+                            "index": 1,
+                            "title": "DGX Spark",
+                            "extract": "The DGX Spark is a personal AI supercomputer.",
+                        }
+                    }
+                }
+            }
+        ).encode()
+
+        class FakeResp:
+            def read(self):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(hardware.urllib.request, "urlopen", lambda req, timeout=None: FakeResp())
+        results = hardware.web_search_hardware("DGX Spark")
+        assert results == [{"title": "DGX Spark", "extract": "The DGX Spark is a personal AI supercomputer."}]
+
+    def test_web_search_failure_returns_empty(self, monkeypatch):
+        def boom(req, timeout=None):
+            raise OSError("network down")
+
+        monkeypatch.setattr(hardware.urllib.request, "urlopen", boom)
+        assert hardware.web_search_hardware("anything") == []
+
+    def test_lookup_without_llm_returns_snippets_only(self, monkeypatch):
+        monkeypatch.setattr(
+            hardware,
+            "web_search_hardware",
+            lambda q, **kw: [{"title": "X", "extract": "snippet"}],
+        )
+        result = hardware.lookup_smart("X")
+        assert result["snippets"]
+        assert result["draft"] is None
+        assert result["draft_error"] is None
+
+    def test_lookup_with_llm_grounds_on_web(self, llm_server, monkeypatch):
+        monkeypatch.setattr(
+            hardware,
+            "web_search_hardware",
+            lambda q, **kw: [{"title": "X", "extract": "UNIQUE-SNIPPET-MARKER 273 GB/s"}],
+        )
+        srv = llm_server(VALID_PROFILE_JSON)
+        result = hardware.lookup_smart(
+            "X", f"http://127.0.0.1:{srv['port']}/v1/chat/completions", "judge"
+        )
+        assert result["draft"] is not None
+        assert result["draft_source"] == "web+llm"
+        # the web excerpt was included in the LLM prompt
+        messages = srv["app"]["last_request"]["messages"]
+        assert "UNIQUE-SNIPPET-MARKER" in messages[-1]["content"]
+
+    def test_lookup_llm_error_keeps_snippets(self, llm_server, monkeypatch):
+        monkeypatch.setattr(
+            hardware, "web_search_hardware", lambda q, **kw: [{"title": "X", "extract": "s"}]
+        )
+        srv = llm_server("definitely not json")
+        result = hardware.lookup_smart(
+            "X", f"http://127.0.0.1:{srv['port']}/v1/chat/completions", "judge"
+        )
+        assert result["draft"] is None
+        assert result["draft_error"]
+        assert result["snippets"]
+
+
+class TestManualApi:
+    def test_create_laptop_profile(self, client):
+        res = client.post(
+            "/api/hardware",
+            json={
+                "name": "Ben's laptop",
+                "device_type": "laptop",
+                "cpu_model": "Intel Core i9-14900HX",
+                "cpu_cores": 24,
+                "ram_gb": 64,
+                "ram_type": "DDR5-5600",
+                "storage_gb": 2000,
+                "storage_type": "NVMe SSD",
+                "vram_gb": 16,
+                "memory_bandwidth_gbps": 720,
+                "tdp_w": 150,
+                "notes": "daily driver",
+            },
+        )
+        assert res.status_code == 200
+        data = res.get_json()
+        assert data["device_type"] == "laptop"
+        assert data["cpu_cores"] == 24
+        assert data["ram_gb"] == 64
+        assert data["source"] == "manual"
+        assert data["verified"] is True
+
+    def test_partial_update_preserves_fields(self, client):
+        client.post("/api/hardware", json={"name": "upd-test", "device_type": "gpu", "vram_gb": 24})
+        res = client.post("/api/hardware", json={"name": "upd-test", "price_usd": 1234})
+        assert res.status_code == 200
+        data = res.get_json()
+        assert data["price_usd"] == 1234
+        assert data["vram_gb"] == 24  # not wiped by the partial update
+
+    def test_requires_name(self, client):
+        assert client.post("/api/hardware", json={"device_type": "gpu"}).status_code == 400
+
+    def test_rejects_non_numeric(self, client):
+        res = client.post("/api/hardware", json={"name": "bad-num", "ram_gb": "lots"})
+        assert res.status_code == 400
+
+    def test_rejects_unknown_fields(self, client):
+        res = client.post("/api/hardware", json={"name": "bad-field", "evil": 1})
+        assert res.status_code == 400
+        assert "unknown fields" in res.get_json()["error"]
+
+    def test_allows_source_tag(self, client):
+        res = client.post(
+            "/api/hardware",
+            json={"name": "tagged", "device_type": "system", "source": "web+llm"},
+        )
+        assert res.status_code == 200
+        assert res.get_json()["source"] == "web+llm"
+
+
+class TestLookupApi:
+    def test_requires_query(self, client):
+        assert client.post("/api/hardware/lookup", json={}).status_code == 400
+
+    def test_unknown_llm_endpoint(self, client, monkeypatch):
+        monkeypatch.setattr(hardware, "web_search_hardware", lambda q, **kw: [])
+        res = client.post(
+            "/api/hardware/lookup", json={"query": "X", "llm_endpoint_name": "ghost"}
+        )
+        assert res.status_code == 404
+
+    def test_web_only_lookup(self, client, monkeypatch):
+        monkeypatch.setattr(
+            hardware,
+            "web_search_hardware",
+            lambda q, **kw: [{"title": "DGX Spark", "extract": "personal AI supercomputer"}],
+        )
+        res = client.post("/api/hardware/lookup", json={"query": "NVIDIA DGX Spark"})
+        assert res.status_code == 200
+        data = res.get_json()
+        assert data["snippets"][0]["title"] == "DGX Spark"
+        assert data["draft"] is None
+
+    def test_grounded_lookup_then_save(self, client, llm_server, test_app, monkeypatch):
+        monkeypatch.setattr(
+            hardware, "web_search_hardware", lambda q, **kw: [{"title": "X", "extract": "marker"}]
+        )
+        srv = llm_server(VALID_PROFILE_JSON)
+        with test_app.app_context():
+            from database import db
+            from models import Endpoint
+
+            db.session.add(
+                Endpoint(
+                    name="hw-judge",
+                    url=f"http://127.0.0.1:{srv['port']}/v1/chat/completions",
+                    model_name="judge",
+                    is_active=True,
+                )
+            )
+            db.session.commit()
+
+        res = client.post(
+            "/api/hardware/lookup",
+            json={"query": "NVIDIA H200 141GB", "llm_endpoint_name": "hw-judge"},
+        )
+        assert res.status_code == 200
+        data = res.get_json()
+        assert data["draft"] is not None
+        assert data["draft_source"] == "web+llm"
+
+        # Not stored yet — save it through the manual route with the source tag.
+        save_res = client.post(
+            "/api/hardware",
+            json={**data["draft"], "source": data["draft_source"]},
+        )
+        assert save_res.status_code == 200
+        assert save_res.get_json()["source"] == "web+llm"
+        assert save_res.get_json()["verified"] is True

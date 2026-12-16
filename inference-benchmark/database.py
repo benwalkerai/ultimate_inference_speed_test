@@ -53,6 +53,27 @@ def _ensure_endpoint_columns() -> None:
         db.session.commit()
 
 
+def _ensure_hardware_columns() -> None:
+    """Add system-spec columns (device_type/cpu/ram/storage) to hardware_profiles."""
+    inspector = inspect(db.engine)
+    if "hardware_profiles" not in inspector.get_table_names():
+        return
+    columns = {col["name"] for col in inspector.get_columns("hardware_profiles")}
+    additions = {
+        "device_type": "VARCHAR(20) NOT NULL DEFAULT 'gpu'",
+        "cpu_model": "VARCHAR(120)",
+        "cpu_cores": "INTEGER",
+        "ram_gb": "FLOAT",
+        "ram_type": "VARCHAR(40)",
+        "storage_gb": "FLOAT",
+        "storage_type": "VARCHAR(40)",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            db.session.execute(text(f"ALTER TABLE hardware_profiles ADD COLUMN {name} {ddl}"))
+            db.session.commit()
+
+
 def seed_hardware() -> None:
     """Insert built-in hardware profiles that do not exist yet. Idempotent."""
     from hardware import seed_hardware as _seed
@@ -102,6 +123,7 @@ def create_app() -> Flask:
         db.create_all()
         _ensure_result_run_id()
         _ensure_endpoint_columns()
+        _ensure_hardware_columns()
         _seed_workloads()
         seed_hardware()
 

@@ -886,5 +886,111 @@ def hardware_enrich(name: str, llm_endpoint: str) -> None:
     )
 
 
+@hardware.command(name="lookup")
+@click.argument("name")
+@click.option("--llm-endpoint", default=None, help="Endpoint used to ground/structure the lookup.")
+@click.option("--save", is_flag=True, help="Store the validated draft profile.")
+def hardware_lookup(name: str, llm_endpoint: str | None, save: bool) -> None:
+    """Smart lookup: keyless web search (+ optional LLM grounding) for NAME."""
+    from hardware import lookup_smart, save_profile
+    from models import Endpoint as EpModel
+
+    _get_app()
+    llm_url = model = provider = None
+    ep_key = None
+    if llm_endpoint:
+        ep = EpModel.query.filter_by(name=llm_endpoint, is_active=True).first()
+        if not ep:
+            click.echo(f"LLM endpoint '{llm_endpoint}' not found or inactive.", err=True)
+            sys.exit(1)
+        llm_url = ep.url
+        model = ep.model_name
+        provider = ep.provider or "openai"
+        ep_key = ep.api_key
+
+    result = lookup_smart(name, llm_url, model, provider=provider or "openai", api_key=ep_key)
+
+    if result["snippets"]:
+        click.echo(f"Web findings for '{name}':")
+        for snip in result["snippets"]:
+            extract = snip["extract"]
+            click.echo(f"\n--- {snip['title']} ---")
+            click.echo(extract[:600] + ("..." if len(extract) > 600 else ""))
+    else:
+        click.echo("No web findings (offline, blocked, or nothing matched).")
+
+    if result.get("draft_error"):
+        click.echo(f"LLM draft failed: {result['draft_error']}", err=True)
+
+    if result.get("draft"):
+        click.echo("\nDraft profile (schema-validated):")
+        for k, v in result["draft"].items():
+            if v is not None:
+                click.echo(f"  {k}: {v}")
+        if save:
+            row = save_profile(result["draft"], source=f"{result['draft_source']}:cli", verified=True)
+            click.echo(f"Saved '{row.name}' (source={row.source}).")
+        else:
+            click.echo("\n(dry run — re-run with --save to store it)")
+    else:
+        click.echo("\nNo draft produced — use 'hardware add' to enter specs manually.")
+
+
+@hardware.command(name="add")
+@click.option("--name", required=True, help="Profile name (unique).")
+@click.option("--device-type", default="gpu", type=click.Choice(["gpu", "system", "laptop", "workstation", "other"]))
+@click.option("--cpu-model", default=None)
+@click.option("--cpu-cores", default=None, type=int)
+@click.option("--ram-gb", default=None, type=float)
+@click.option("--ram-type", default=None)
+@click.option("--storage-gb", default=None, type=float)
+@click.option("--storage-type", default=None)
+@click.option("--vram-gb", default=None, type=float)
+@click.option("--bandwidth-gbps", default=None, type=float)
+@click.option("--tdp-w", default=None, type=float)
+@click.option("--price-usd", default=None, type=float)
+@click.option("--notes", default=None)
+def hardware_add(
+    name: str,
+    device_type: str,
+    cpu_model: str | None,
+    cpu_cores: int | None,
+    ram_gb: float | None,
+    ram_type: str | None,
+    storage_gb: float | None,
+    storage_type: str | None,
+    vram_gb: float | None,
+    bandwidth_gbps: float | None,
+    tdp_w: float | None,
+    price_usd: float | None,
+    notes: str | None,
+) -> None:
+    """Add/update a hardware profile manually (e.g. your own laptop specs)."""
+    from hardware import save_profile
+
+    _get_app()
+    data = {
+        "name": name,
+        "device_type": device_type,
+        "cpu_model": cpu_model,
+        "cpu_cores": cpu_cores,
+        "ram_gb": ram_gb,
+        "ram_type": ram_type,
+        "storage_gb": storage_gb,
+        "storage_type": storage_type,
+        "vram_gb": vram_gb,
+        "memory_bandwidth_gbps": bandwidth_gbps,
+        "tdp_w": tdp_w,
+        "price_usd": price_usd,
+        "notes": notes,
+    }
+    row = save_profile(data, source="manual", verified=True)
+    click.echo(
+        f"Saved '{row.name}' ({row.device_type}): "
+        f"{row.vram_gb or row.ram_gb or '?'} GB, {row.memory_bandwidth_gbps or '?'} GB/s, "
+        f"${row.price_usd if row.price_usd is not None else '?'}"
+    )
+
+
 if __name__ == "__main__":
     cli()

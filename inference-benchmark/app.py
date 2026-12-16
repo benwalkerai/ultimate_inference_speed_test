@@ -809,17 +809,92 @@ def list_hardware() -> tuple[Response, int]:
     return jsonify({"hardware": [h.to_dict() for h in rows]}), 200
 
 
+@app.post("/api/hardware")
+@csrf.exempt
+def hardware_manual_route() -> tuple[Response, int] | Response:
+    """Create or update a hardware profile from user-supplied specs.
+
+    Body: ``{"name": "...", "device_type": "laptop", "cpu_model": "...",
+    "ram_gb": 32, ...}`` — any subset of :data:`hardware.PROFILE_FIELDS`.
+    Stored as ``source='manual'``, ``verified=True`` (the user attests it).
+    """
+    from hardware import PROFILE_FIELDS, HardwareEnrichError, save_profile
+
+    data = request.get_json(force=True) or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "name is required"}), 400
+
+    # Light numeric validation so bad input gets a 400, not a DB error.
+    for field in ("cpu_cores", "ram_gb", "storage_gb", "vram_gb", "memory_bandwidth_gbps", "tdp_w", "price_usd"):
+        value = data.get(field)
+        if value is not None:
+            try:
+                data[field] = float(value)
+                if field == "cpu_cores":
+                    data[field] = int(data[field])
+            except (TypeError, ValueError):
+                return jsonify({"error": f"{field} must be a number"}), 400
+
+    # Reject unknown fields loudly instead of silently dropping them.
+    # "source" is allowed so a confirmed lookup draft can keep its provenance.
+    unknown = [k for k in data if k not in PROFILE_FIELDS and k not in ("name", "source")]
+    if unknown:
+        return jsonify({"error": f"unknown fields: {', '.join(sorted(unknown))}"}), 400
+
+    source = str(data.get("source") or "manual").strip()[:100] or "manual"
+    try:
+        row = save_profile(data, source=source, verified=True)
+    except HardwareEnrichError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(row.to_dict()), 200
+
+
+@app.post("/api/hardware/lookup")
+@csrf.exempt
+@limiter.limit("20 per minute")
+def hardware_lookup_route() -> tuple[Response, int] | Response:
+    """Smart hardware lookup: keyless web search, optionally LLM-grounded.
+
+    Body: ``{"query": "NVIDIA DGX Spark", "llm_endpoint_name": "my-judge"?}``.
+    Returns ``{query, snippets, draft, draft_source, draft_error}`` — the draft
+    is schema-validated but NOT stored; save it via ``POST /api/hardware``.
+    """
+    from hardware import lookup_smart
+
+    data = request.get_json(force=True) or {}
+    query = (data.get("query") or data.get("name") or "").strip()
+    if not query:
+        return jsonify({"error": "query is required"}), 400
+
+    llm_url = model = None
+    provider = "openai"
+    endpoint_key = None
+    llm_endpoint_name = data.get("llm_endpoint_name")
+    if llm_endpoint_name:
+        llm_endpoint = Endpoint.query.filter_by(name=llm_endpoint_name, is_active=True).first()
+        if not llm_endpoint:
+            return jsonify({"error": f"LLM endpoint '{llm_endpoint_name}' not found or inactive"}), 404
+        llm_url = llm_endpoint.url
+        model = llm_endpoint.model_name
+        provider = llm_endpoint.provider or "openai"
+        endpoint_key = llm_endpoint.api_key
+
+    result = lookup_smart(query, llm_url, model, provider=provider, api_key=endpoint_key)
+    return jsonify(result), 200
+
+
 @app.post("/api/hardware/enrich")
 @csrf.exempt
 @limiter.limit("20 per minute")
 def hardware_enrich_route() -> tuple[Response, int] | Response:
-    """Create/refresh a hardware profile by asking a configured LLM endpoint.
+    """Create/refresh a hardware profile: web lookup grounded through an LLM.
 
-    Body: ``{"name": "NVIDIA H200", "llm_endpoint_name": "my-judge"}``. The
-    LLM response is schema-validated before storage (source marked ``llm``).
+    Body: ``{"name": "NVIDIA H200", "llm_endpoint_name": "my-judge"}``. Web
+    excerpts (when found) ground the LLM answer, which is schema-validated
+    before storage; source marked ``web+llm:<endpoint>`` or ``llm:<endpoint>``.
     """
-    from hardware import HardwareEnrichError, enrich_from_llm
-    from models import HardwareProfile
+    from hardware import HardwareEnrichError, lookup_smart, save_profile
 
     data = request.get_json(force=True) or {}
     name = (data.get("name") or "").strip()
@@ -831,29 +906,21 @@ def hardware_enrich_route() -> tuple[Response, int] | Response:
     if not llm_endpoint:
         return jsonify({"error": f"LLM endpoint '{llm_endpoint_name}' not found or inactive"}), 404
 
-    try:
-        profile_data = enrich_from_llm(
-            name,
-            llm_endpoint.url,
-            llm_endpoint.model_name,
-            llm_endpoint.provider or "openai",
-            llm_endpoint.api_key,
-        )
-    except HardwareEnrichError as exc:
-        return jsonify({"error": str(exc)}), 502
+    result = lookup_smart(
+        name,
+        llm_endpoint.url,
+        llm_endpoint.model_name,
+        provider=llm_endpoint.provider or "openai",
+        api_key=llm_endpoint.api_key,
+    )
+    if result.get("draft") is None:
+        return jsonify({"error": result.get("draft_error") or "no draft produced"}), 502
 
-    row = HardwareProfile.query.filter_by(name=name).first()
-    if row is None:
-        row = HardwareProfile(name=name)
-        db.session.add(row)
-    row.vram_gb = profile_data.get("vram_gb")
-    row.memory_bandwidth_gbps = profile_data.get("memory_bandwidth_gbps")
-    row.tdp_w = profile_data.get("tdp_w")
-    row.price_usd = profile_data.get("price_usd")
-    row.notes = profile_data.get("notes")
-    row.source = f"llm:{llm_endpoint_name}"
-    row.verified = True  # schema-validated machine output
-    db.session.commit()
+    source = f"{result['draft_source']}:{llm_endpoint_name}"
+    try:
+        row = save_profile(result["draft"], source=source, verified=True)
+    except HardwareEnrichError as exc:
+        return jsonify({"error": str(exc)}), 400
     return jsonify(row.to_dict()), 200
 
 

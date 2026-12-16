@@ -149,21 +149,184 @@ async function addEndpoint() {
     }
 }
 
-async function loadHardwareOptions() {
-    const select = $("newHardware");
-    if (!select) return;
+// ---------------------------------------------------------------- hardware
+let lastHardwareDraft = null;
+let lastHardwareSource = "web+llm";
+
+function hwSpecs(h) {
+    const parts = [];
+    if (h.device_type && h.device_type !== "gpu") parts.push(h.device_type);
+    if (h.cpu_model) parts.push(`${h.cpu_model}${h.cpu_cores ? ` (${h.cpu_cores}c)` : ""}`);
+    if (h.ram_gb) parts.push(`${h.ram_gb} GB ${h.ram_type || "RAM"}`);
+    if (h.storage_gb) parts.push(`${h.storage_gb} GB ${h.storage_type || "storage"}`);
+    if (h.vram_gb) parts.push(`${h.vram_gb} GB VRAM`);
+    if (h.memory_bandwidth_gbps) parts.push(`${h.memory_bandwidth_gbps} GB/s`);
+    if (h.tdp_w) parts.push(`${h.tdp_w} W`);
+    return parts.length ? parts.join(" · ") : "—";
+}
+
+async function loadHardware() {
     try {
         const res = await fetch("/api/hardware");
         const data = await res.json();
-        for (const h of data.hardware || []) {
-            const opt = document.createElement("option");
-            opt.value = h.id;
-            opt.textContent = `${h.name}${h.price_usd ? ` ($${h.price_usd}/unit)` : ""}`;
-            select.appendChild(opt);
+        const rows = data.hardware || [];
+
+        const tbody = $("hardwareTable");
+        if (tbody) {
+            tbody.innerHTML = rows.length
+                ? ""
+                : '<tr><td colspan="5" class="muted">No hardware profiles yet.</td></tr>';
+            for (const h of rows) {
+                const tr = document.createElement("tr");
+                tr.innerHTML = `<td>${esc(h.name)}${h.verified ? "" : ' <span class="badge">unverified</span>'}</td>
+                    <td class="small">${esc(h.device_type || "gpu")}</td>
+                    <td class="muted small">${esc(hwSpecs(h))}</td>
+                    <td class="num">${h.price_usd ? "$" + Number(h.price_usd).toLocaleString() : "—"}</td>
+                    <td class="muted small">${esc(h.source || "")}</td>`;
+                tbody.appendChild(tr);
+            }
+        }
+
+        const select = $("newHardware");
+        if (select) {
+            select.innerHTML = '<option value="">None</option>';
+            for (const h of rows) {
+                const opt = document.createElement("option");
+                opt.value = h.id;
+                opt.textContent = `${h.name}${h.price_usd ? ` ($${Number(h.price_usd).toLocaleString()})` : ""}`;
+                select.appendChild(opt);
+            }
+        }
+
+        const llmSelect = $("hwLlm");
+        if (llmSelect) {
+            const current = llmSelect.value;
+            llmSelect.innerHTML = '<option value="">Web search only</option>';
+            const epRes = await fetch("/api/endpoints");
+            const epData = await epRes.json();
+            for (const ep of epData.endpoints || []) {
+                if (!ep.is_active) continue;
+                const opt = document.createElement("option");
+                opt.value = ep.name;
+                opt.textContent = `${ep.name} (${ep.model_name})`;
+                llmSelect.appendChild(opt);
+            }
+            llmSelect.value = current || "";
         }
     } catch {
         /* hardware list is optional */
     }
+}
+
+async function lookupHardware() {
+    const box = $("hwLookupResult");
+    const query = $("hwQuery").value.trim();
+    if (!query) {
+        showStatus("Enter a hardware name to look up", "error");
+        return;
+    }
+    box.innerHTML = '<p class="muted small">Searching…</p>';
+    const payload = { query };
+    const llm = $("hwLlm").value;
+    if (llm) payload.llm_endpoint_name = llm;
+    const res = await fetch("/api/hardware/lookup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        box.innerHTML = "";
+        showStatus(data.error || "Lookup failed", "error");
+        return;
+    }
+
+    let html = "";
+    if ((data.snippets || []).length) {
+        html += '<p class="small"><strong>Web findings</strong></p>';
+        for (const snip of data.snippets) {
+            html += `<details><summary class="small">${esc(snip.title)}</summary><p class="muted small">${esc(snip.extract.slice(0, 700))}…</p></details>`;
+        }
+    } else {
+        html += '<p class="muted small">No web findings (offline or nothing matched).</p>';
+    }
+    if (data.draft_error) {
+        html += `<p class="small" style="color:#f87171">LLM draft failed: ${esc(data.draft_error)}</p>`;
+    }
+    if (data.draft) {
+        lastHardwareDraft = data.draft;
+        lastHardwareSource = data.draft_source || "llm";
+        const d = data.draft;
+        html += `<div style="margin:8px 0"><span class="muted small">Draft (${esc(data.draft_source || "llm")}, schema-validated):</span>
+            <div class="small">${esc(hwSpecs(d))}${d.price_usd ? " · $" + Number(d.price_usd).toLocaleString() : ""}</div></div>
+            <button class="btn-primary" onclick="saveHardwareDraft()">Save draft as &quot;${esc(d.name)}&quot;</button>`;
+    } else if (!data.draft_error) {
+        html += '<p class="muted small">No draft produced — pick an LLM endpoint above, or use the manual form below.</p>';
+    }
+    box.innerHTML = html;
+}
+
+async function saveHardwareDraft() {
+    if (!lastHardwareDraft) return;
+    const payload = { ...lastHardwareDraft, source: lastHardwareSource };
+    const res = await fetch("/api/hardware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+        showStatus(`Saved hardware '${lastHardwareDraft.name}'`, "success");
+        lastHardwareDraft = null;
+        $("hwLookupResult").innerHTML = "";
+        loadHardware();
+    } else {
+        const data = await res.json().catch(() => ({}));
+        showStatus(data.error || "Failed to save draft", "error");
+    }
+}
+
+function saveHardwareManual() {
+    const name = $("hwName").value.trim();
+    if (!name) {
+        showStatus("Hardware name is required", "error");
+        return;
+    }
+    const payload = { name, device_type: $("hwType").value };
+    const num = (id) => {
+        const v = $(id).value.trim();
+        return v === "" ? undefined : Number(v);
+    };
+    const str = (id) => {
+        const v = $(id).value.trim();
+        return v === "" ? undefined : v;
+    };
+    const assign = (key, value) => {
+        if (value !== undefined) payload[key] = value;
+    };
+    assign("cpu_model", str("hwCpu"));
+    assign("cpu_cores", num("hwCpuCores"));
+    assign("ram_gb", num("hwRam"));
+    assign("ram_type", str("hwRamType"));
+    assign("storage_gb", num("hwStorage"));
+    assign("storage_type", str("hwStorageType"));
+    assign("vram_gb", num("hwVram"));
+    assign("memory_bandwidth_gbps", num("hwBandwidth"));
+    assign("tdp_w", num("hwTdp"));
+    assign("price_usd", num("hwPrice"));
+    assign("notes", str("hwNotes"));
+    fetch("/api/hardware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+    }).then(async (res) => {
+        if (res.ok) {
+            showStatus(`Saved hardware '${name}'`, "success");
+            loadHardware();
+        } else {
+            const data = await res.json().catch(() => ({}));
+            showStatus(data.error || "Failed to save hardware", "error");
+        }
+    });
 }
 
 // ---------------------------------------------------------------- run
@@ -446,7 +609,7 @@ document.addEventListener("DOMContentLoaded", () => {
     loadWorkloads();
     loadSuites();
     refreshEndpoints();
-    loadHardwareOptions();
+    loadHardware();
     loadPricingStatus();
     if (window.Chart) {
         Chart.defaults.font.family = "'Inter', 'Segoe UI', Arial, sans-serif";
