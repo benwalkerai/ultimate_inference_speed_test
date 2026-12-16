@@ -1,3 +1,5 @@
+name: inference-benchmark
+
 services:
   inference-benchmark:
     build: .
@@ -12,11 +14,11 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       DATABASE_URL: sqlite:////data/benchmark.db
-      # Optional: uncomment to gate the whole app behind an API key.
-      # API clients send X-API-Key / Authorization: Bearer; browsers use /login.
-      # INFERENCE_BENCHMARK_API_KEY: ***
-      # Optional: keep login sessions stable across restarts.
-      # INFERENCE_BENCHMARK_SECRET_KEY: change…ring
+      # Keys come from a .env file next to this compose file (chmod 600,
+      # never committed). Empty values keep the corresponding feature off:
+      # no API key -> app stays open; no secret key -> random per boot.
+      INFERENCE_BENCHMARK_API_KEY: ${INFERENCE_BENCHMARK_API_KEY:-}
+      INFERENCE_BENCHMARK_SECRET_KEY: ${INFERENCE_BENCHMARK_SECRET_KEY:-}
     volumes:
       - benchmark-data:/data
     restart: unless-stopped
