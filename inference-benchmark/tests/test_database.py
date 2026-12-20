@@ -1,53 +1,9 @@
 """Tests for database.py and models.py modules."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 
-from database import create_app, init_db, db, BenchmarkResult as DatabaseBenchmarkResult
+from database import create_app, init_db, db
 from models import Endpoint, Result
-
-
-class TestDatabaseModels:
-    """Tests for database models."""
-
-    def test_benchmark_result_model_columns(self):
-        """Test BenchmarkResult model column definitions."""
-        assert DatabaseBenchmarkResult.__tablename__ == "benchmark_results"
-        assert DatabaseBenchmarkResult.endpoint_name.nullable is False
-        assert DatabaseBenchmarkResult.endpoint_url.nullable is False
-        assert DatabaseBenchmarkResult.model_name.nullable is False
-        assert DatabaseBenchmarkResult.prompt.nullable is False
-        assert DatabaseBenchmarkResult.success.nullable is False
-        assert DatabaseBenchmarkResult.created_at.nullable is False
-
-    def test_benchmark_result_to_dict(self, test_app):
-        """Test BenchmarkResult.to_dict() method."""
-        with test_app.app_context():
-            result = DatabaseBenchmarkResult(
-                endpoint_name="test",
-                endpoint_url="http://test.com",
-                model_name="test-model",
-                prompt="test prompt",
-            )
-            result.ttft_ms = 100.0
-            result.latency_ms = 500.0
-            result.tokens_generated = 100
-            result.input_tokens = 20
-            result.output_tokens = 80
-            result.success = True
-            result.created_at = datetime.utcnow()
-
-            data = result.to_dict()
-            assert data["endpoint_name"] == "test"
-            assert data["endpoint_url"] == "http://test.com"
-            assert data["model_name"] == "test-model"
-            assert data["prompt"] == "test prompt"
-            assert data["ttft_ms"] == 100.0
-            assert data["latency_ms"] == 500.0
-            assert data["tokens_generated"] == 100
-            assert data["input_tokens"] == 20
-            assert data["output_tokens"] == 80
-            assert data["success"] is True
-            assert "created_at" in data
 
 
 class TestCreateApp:
@@ -77,7 +33,7 @@ class TestInitDB:
             tables = db.inspect(db.engine).get_table_names()
             assert "endpoints" in tables
             assert "results" in tables
-            assert "benchmark_results" in tables
+            assert "benchmark_results" not in tables
 
 
 class TestModelsEndpoint:
@@ -101,8 +57,8 @@ class TestModelsEndpoint:
                 model_name="test-model",
                 is_active=True,
             )
-            endpoint.created_at = datetime.utcnow()
-            endpoint.updated_at = datetime.utcnow()
+            endpoint.created_at = datetime.now(timezone.utc)
+            endpoint.updated_at = datetime.now(timezone.utc)
 
             data = endpoint.to_dict()
             assert data["id"] == endpoint.id
@@ -157,7 +113,7 @@ class TestModelsResult:
                 success=True,
                 error_message=None,
             )
-            result.created_at = datetime.utcnow()
+            result.created_at = datetime.now(timezone.utc)
             db.session.add(result)
             db.session.commit()
 
